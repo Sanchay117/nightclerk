@@ -36,7 +36,13 @@ def describe(ev: dict) -> str:
         sig = f" signals: {', '.join(d['signals'])}" if d.get("signals") else ""
         return f"{d['case_id']} received from {who}{sig}"
     if t == "model_call":
-        return f"model call ({d.get('purpose')}): {d.get('stop_reason')}, ${Decimal(str(d.get('cost_usd') or 0)):.4f}"
+        if d.get("outcome") == "no_recording":
+            return f"model call ({d.get('purpose')}): no recording for this request, so no answer"
+        cost = f"${Decimal(str(d.get('cost_usd') or 0)):.4f}"
+        if d.get("mode") == "replay":  # nothing is charged; the cost is what the recorded call cost
+            return (f"model call ({d.get('purpose')}, replayed): {d.get('stop_reason')}, cost $0 "
+                    f"(recorded live at {cost})" + (", REQUEST CHANGED" if d.get("replay_diverged") else ""))
+        return f"model call ({d.get('purpose')}): {d.get('stop_reason')}, {cost}"
     if t == "reader_result":
         form = d.get("form") or {}
         return f"{d['case_id']} read as {form.get('doc_kind', '?')} ({d['status']})"
@@ -69,6 +75,10 @@ def describe(ev: dict) -> str:
         return f"DECISION {d['case_id']}: {d['status']} ({d['reason']})"
     if t == "email_sent":
         return f"email sent: {d['kind']} to {d['to']}"
+    if t == "reconcile_start":
+        return f"checking {d.get('payments')} payment(s) at the bank ({d.get('scope')})"
+    if t == "reconcile_interrupted":
+        return f"bank check interrupted by the kill switch ({d.get('scope')})"
     if t == "reconcile_end":
         return f"reconciled: {d.get('results')}"
     if t == "killed":
@@ -105,6 +115,8 @@ def _state(events: list[dict]) -> dict:
         if t == "model_call":
             s["calls"] += 1
             s["cost"] = Decimal(str(d.get("run_cost_usd") or s["cost"]))
+            if d.get("mode") == "replay":
+                s["replay"] = True
         if t == "run_end":
             s["status"] = d["status"]
         if t == "killed":
@@ -121,7 +133,8 @@ def render(events: list[dict], paths: Paths, budget: Decimal, bank_live: dict | 
     status_style = {"running": "bold green", "completed": "bold cyan", "killed": "bold red"}.get(s["status"], "bold yellow")
     head.add_row(
         Text.assemble(("NIGHTCLERK ", "bold"), (s["run_id"] or "no run yet", "dim"), "  ", (s["status"].upper(), status_style)),
-        Text.assemble(f"model calls {s['calls']}  cost ${s['cost']:.4f} / ${budget:.2f}  ",
+        Text.assemble(f"model calls {s['calls']}{' (replayed)' if s.get('replay') else ''}  "
+                      f"cost ${s['cost']:.4f} / ${budget:.2f}  ",
                       ("KILL SWITCH ENGAGED" if kill else "kill switch: armed (nightclerk kill)", "bold red" if kill else "dim")),
     )
     now = Panel(Text(s["step"] or "waiting for the first event"), title="now", border_style="cyan")

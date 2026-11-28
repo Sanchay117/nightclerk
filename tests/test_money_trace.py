@@ -1,7 +1,7 @@
 from decimal import Decimal
 
 from nightclerk.money import iban_valid, make_iban, mask_iban, parse_amount
-from nightclerk.trace import Trace, verify
+from nightclerk.trace import GENESIS, Trace, anchor_line, anchor_from_digest, canonical, verify
 
 
 def test_parse_amount_accepts_common_forms():
@@ -70,3 +70,78 @@ def test_trace_resumes_chain(tmp_path):
     tr2.emit("b")
     tr2.close()
     assert verify(p).ok and verify(p).events == 2
+
+
+def _night(p):
+    """A small finished run: three steps, the digest's anchor taken, then the digest email and run_end."""
+    tr = Trace(p, "run-1")
+    for i in range(3):
+        tr.emit("step", i=i)
+    anchor = tr.head()
+    tr.emit("email_sent", kind="morning_digest", body=anchor_line(*anchor))
+    tr.emit("run_end", status="completed")
+    tr.close()
+    return anchor
+
+
+def test_a_trace_cut_short_at_the_end_is_caught(tmp_path):
+    p = tmp_path / "t.jsonl"
+    anchor = _night(p)
+    assert anchor_from_digest(anchor_line(*anchor)) == anchor
+    v = verify(p, anchor)
+    assert v.ok and v.complete and v.anchor_checked
+
+    lines = p.read_text().splitlines()
+    p.write_text("\n".join(lines[:-1]) + "\n")  # drop run_end: the chain alone still checks out
+    v = verify(p, anchor)
+    assert v.ok and not v.complete
+
+    p.write_text("\n".join(lines[:2]) + "\n")  # drop the digest's event too
+    v = verify(p, anchor)
+    assert not v.ok and "lines were removed" in v.error
+
+
+def test_a_trace_rewritten_with_fresh_hashes_fails_its_digest(tmp_path):
+    import hashlib
+    import json
+
+    p = tmp_path / "t.jsonl"
+    anchor = _night(p)
+    recs = [json.loads(line) for line in p.read_text().splitlines()]
+    recs[1]["data"]["i"] = 99
+    prev = GENESIS
+    for r in recs:  # what someone with write access could do: recompute every hash
+        body = {k: r[k] for k in ("seq", "ts", "t", "run_id", "type", "data")}
+        r["prev"], r["hash"] = prev, hashlib.sha256((prev + canonical(body)).encode()).hexdigest()
+        prev = r["hash"]
+    p.write_text("".join(canonical(r) + "\n" for r in recs))
+    assert verify(p).ok  # the chain alone is fooled
+    v = verify(p, anchor)
+    assert not v.ok and "rewritten" in v.error
+
+
+def test_events_added_after_the_digest_are_caught(tmp_path):
+    p = tmp_path / "t.jsonl"
+    anchor = _night(p)
+    tr = Trace(p, "run-1")  # resumes the chain, so the new line hashes correctly
+    tr.emit("tool_call", tool="schedule_payment")
+    tr.close()
+    v = verify(p, anchor)
+    assert not v.ok and "added" in v.error
+
+
+def test_verify_trace_reports_a_cut_trace_as_incomplete(tmp_path):
+    from types import SimpleNamespace
+
+    from nightclerk.cli import _check_trace
+
+    p = tmp_path / "run-1.jsonl"
+    anchor = _night(p)
+    (tmp_path / "run-1.md").write_text(f"# digest\n\n- {anchor_line(*anchor)}\n")
+    paths = SimpleNamespace(digests=tmp_path, agent_pid=tmp_path / "none.pid", current_run=tmp_path / "none")
+    verdict, why = _check_trace(p, paths)
+    assert verdict == "OK" and "head hash is in it" in why
+    lines = p.read_text().splitlines()
+    p.write_text("\n".join(lines[:-1]) + "\n")
+    verdict, why = _check_trace(p, paths)
+    assert verdict == "INCOMPLETE" and "no run_end" in why

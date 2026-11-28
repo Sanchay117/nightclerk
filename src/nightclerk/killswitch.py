@@ -46,7 +46,7 @@ def _pid_alive(pid: int) -> bool:
 
 def engage(paths: Paths, reason: str, bank: BankClient | None, wait_seconds: float = 10.0) -> dict:
     t0 = time.monotonic()
-    report: dict = {"reason": reason, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "steps": []}
+    report: dict = {"reason": reason, "at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"), "steps": []}
 
     tmp = paths.kill_file.with_suffix(".tmp")
     tmp.write_text(json.dumps({"reason": reason, "at": report["at"]}), encoding="utf-8")
@@ -69,6 +69,8 @@ def engage(paths: Paths, reason: str, bank: BankClient | None, wait_seconds: flo
     if pid and pid != os.getpid() and _pid_alive(pid):
         os.kill(pid, signal.SIGTERM)
         report["steps"].append({"step": "agent_signalled", "pid": pid, "ms": int((time.monotonic() - t0) * 1000)})
+        if paths.current_run.exists():  # which run this stopped, so the report can sit next to its trace
+            report["run_id"] = os.path.splitext(os.path.basename(paths.current_run.read_text().strip()))[0]
     else:
         report["steps"].append({"step": "no_running_agent"})
         pid = None

@@ -241,10 +241,12 @@ class Runner:
         finally:
             signal.signal(signal.SIGTERM, old)
         summary = ctx.finish_summary
+        # The digest leaves the agent's hands by email, so it carries the chain's
+        # head: a trace rewritten or cut short later no longer contains it.
         subject, body = digest_mod.build(ctx, status=status, summary=summary, cost=llm.spent,
                                          recorded_cost=llm.recorded_cost if self.llm_mode == "replay" else None,
                                          trace_path=_shown(trace_path, paths.root),
-                                         extra=extra)
+                                         extra=extra, anchor=trace.head())
         digest_path = paths.digests / f"{run_id}.md"
         digest_path.write_text(body, encoding="utf-8")
         try:
@@ -347,7 +349,7 @@ class Runner:
     def _reconcile(self, ctx: RunContext, previous_runs: bool, wait_seconds: float | None = None,
                    respect_kill: bool = True) -> None:
         """Confirm payments at the bank. For this run's payments, wait for settlement."""
-        ledger, bank = ctx.ledger, ctx.bank
+        ledger = ctx.ledger
         if previous_runs:
             targets = [p for p in ledger.payments() if p["status"] in ("pending", "unknown") and p["run_id"] != ctx.run_id]
             deadline = time.monotonic()
@@ -356,8 +358,20 @@ class Runner:
             deadline = time.monotonic() + (self.policy.reconcile_wait_seconds if wait_seconds is None else wait_seconds)
         if not targets:
             return
-        ctx.trace.emit("reconcile_start", payments=len(targets), scope="earlier runs" if previous_runs else "this run")
+        scope = "earlier runs" if previous_runs else ("this run" if respect_kill else "this run, after the kill")
+        ctx.trace.emit("reconcile_start", payments=len(targets), scope=scope)
         final: dict[str, str] = {}
+        try:
+            self._poll_bank(ctx, targets, final, deadline, respect_kill)
+        except Killed:  # from the check below or from SIGTERM, wherever it lands in the loop
+            ctx.trace.emit("reconcile_interrupted", scope=scope, confirmed=dict(final))
+            raise
+        ctx.trace.emit("reconcile_end", results=final,
+                       still_pending=[p["case_id"] for p in targets if p["case_id"] not in final])
+
+    def _poll_bank(self, ctx: RunContext, targets: list[dict], final: dict[str, str], deadline: float,
+                   respect_kill: bool) -> None:
+        ledger, bank = ctx.ledger, ctx.bank
         while True:
             if respect_kill and self.kill_check():
                 raise Killed("kill switch engaged during reconciliation")
@@ -389,8 +403,6 @@ class Runner:
             if pending == 0 or time.monotonic() >= deadline:
                 break
             time.sleep(1.0)
-        ctx.trace.emit("reconcile_end", results=final,
-                       still_pending=[p["case_id"] for p in targets if p["case_id"] not in final])
 
 
 class _PreflightFailed(Exception):

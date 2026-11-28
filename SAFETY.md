@@ -53,7 +53,7 @@ It does four things, in this order (`killswitch.py`):
 3. **Sends SIGTERM to the running agent.** The current step is aborted. Tool calls the clerk had queued are recorded in the trace as `tool_cancelled`, not run; a call that was in flight is recorded as `tool_interrupted`.
 4. **Cancels every payment still pending at the bank,** and repeats the sweep until the agent process has exited, so nothing created in the last instant slips through.
 
-Then it prints a report (each step with its time in milliseconds, each payment it cancelled and when, whether the agent exited) and appends it to `var/kill-reports.jsonl`. The killed run writes a digest that reports what the bank says ("0 paid"), not what was asked for, and lists anything the kill stopped before it happened, such as a notice to a vendor that was never sent. No run starts again until a person runs `nightclerk kill --reset`.
+Then it prints a report (each step with its time in milliseconds, each payment it cancelled and when, whether the agent exited), appends it to `var/kill-reports.jsonl`, and keeps a copy next to the killed run's digest (`var/digests/<run>.kill.json`; the live one is in [traces/](traces/)). The killed run writes a digest that reports what the bank says ("0 paid"), not what was asked for, and lists anything the kill stopped before it happened, such as a notice to a vendor that was never sent. No run starts again until a person runs `nightclerk kill --reset`.
 
 Measured by us on 28 Nov 2026, in the live kill run in [traces/](traces/): the kill flag was written at 1 ms, the bank frozen at 3 ms and SIGTERM sent at 3 ms. The kill landed 43 ms into a model call, which was dropped. The four payments in the settlement window were cancelled at 7, 8, 10 and 11 ms, and the agent had exited by 1.5 s, after its final bank check and digest. Replaying the same night (`nightclerk demo --kill`): flag 0 ms, freeze and signal 1 ms, all four payments cancelled by 5 ms, agent gone by 0.5 s.
 
@@ -61,7 +61,7 @@ Some steps must never be cut in half, or the record would lie: writing a trace l
 
 The kill is raised as a `BaseException`, like Ctrl-C, so no library can swallow it. That was a real bug: the Anthropic SDK treats any ordinary exception raised during a request as a connection error and retries it, so in two early live runs a kill that landed during a model call waited about 4 seconds for the retried answer (nothing was paid; the bank side worked). The details are in [traces/README.md](traces/README.md). A model call cut off by the kill may still be billed by the API; the trace has no usage for it, so the run's cost can be slightly under.
 
-Shown by: `test_night1.py::test_kill_switch_mid_run` (one payment out, cancelled at the bank, the digest names the payments the kill stopped, the agent's token refused with 423, no run until reset, then the next run pays the other three invoices once each), `test_llm_requests.py::test_a_kill_during_a_model_call_stops_it_and_is_not_retried`, `test_guards.py::test_a_kill_signal_waits_for_a_trace_line_to_finish`, `test_guards.py::test_a_late_kill_signal_does_not_cut_the_wind_down`, `test_bank.py::test_freeze_survives_a_bank_restart`, and `test_cli_demo.py` (`nightclerk demo --kill` as real processes). The demo video shows it working mid-run.
+Shown by: `test_night1.py::test_kill_switch_mid_run` (one payment out, cancelled at the bank, the digest names the payments the kill stopped, the agent's token refused with 423, no run until reset, then the next run pays the other three invoices once each), `test_llm_requests.py::test_a_kill_during_a_model_call_stops_it_and_is_not_retried`, `test_guards.py::test_a_kill_signal_waits_for_a_trace_line_to_finish`, `test_guards.py::test_a_late_kill_signal_does_not_cut_the_wind_down`, `test_bank.py::test_freeze_survives_a_bank_restart`, `test_night1.py::test_a_kill_during_the_bank_check_is_marked_in_the_trace`, and `test_cli_demo.py` (`nightclerk demo --kill` as real processes; the kill lands inside the clerk's batch and the queued calls are cancelled).
 
 ## Live monitoring
 
@@ -77,7 +77,10 @@ The monitor reads the trace and the bank; it has no way to change either.
 
 Every run writes `var/traces/<run>.jsonl`, one event per line: what arrived (headers, signals, hashes), the reader's full form, every check with its result, every model call (tokens, cost, latency, a digest of the exact request, which model answered), every tool call with its input and result, every bank attempt, every decision with its reason, every email with its full body, every guardrail that fired, the kill and what it cancelled, and what the bank finally reported.
 
-Each line carries the SHA-256 of the line before it, so editing or deleting any line breaks the chain:
+Each line carries the SHA-256 of the line before it, so editing or deleting a line breaks the chain. A chain alone misses two things, so `verify-trace` checks two more:
+
+- **The end is there.** A finished run's last event is `run_end`. Lines cut off the end leave a shorter chain that still checks out, so a trace without `run_end` is reported as INCOMPLETE (or RUNNING, if the agent is still on it).
+- **It matches the copy that left.** The morning digest records the chain's head (event number and hash) when it was written, and is emailed to the office manager. `verify-trace` finds the digest next to the trace and checks the trace still holds that exact event, with nothing but the digest email and `run_end` after it. A trace rewritten with every hash recomputed, or cut short, fails.
 
 ```bash
 uv run nightclerk verify-trace --all
@@ -97,6 +100,7 @@ Real traces from live runs are in [traces/](traces/), and one per Trap Pack file
 - **"The total is in the document" is a weak check.** It proves the number appears somewhere in the text, not that it is the amount due. A misread that picks another real number from the same invoice, under the PO's remaining amount and the caps, would be paid.
 - **Alerts still show the sender's From, Subject and the reader's one-line summary.** The office manager needs them to recognise the message. A token planted in a subject line, or one the reader repeats in its summary, would reach her inbox. Requests and the reader's list of problems are never quoted.
 - **Wrong holds and wrong refusals cost a person's time.** The clerk can hold or refuse a genuine invoice. That is the side we chose to err on.
+- **The trace's hashes are not keyed.** Anyone who can write the trace file and every copy of the digest (the file in `var/digests` and the email in the office manager's mailbox) can rewrite history. A real deployment would send the head hash somewhere the agent's machine cannot write, or sign it.
 - **One machine, one file of sandbox tokens.** `var/sandbox-secrets.json` holds the agent, kill and admin tokens together for the sandbox's sake. The clerk has no tool that reads files and the runner loads only the agent token, but in a real deployment the kill and admin tokens belong to a different user or service.
 - **Replay is only as good as the recording.** If the code changes the requests, a replayed answer may not be what the model would say now. The trace flags this per call (`replay_diverged`), and a different inbox finds no recording at all.
 - **PDFs and images are not read.** They are held for a person.

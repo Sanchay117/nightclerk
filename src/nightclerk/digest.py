@@ -7,6 +7,7 @@ from decimal import Decimal
 from .money import fmt
 from .reader import describe_requests
 from .tools import RunContext
+from .trace import anchor_line
 
 NEEDS_YOU = {"held", "awaiting_po", "awaiting_verification", "failed"}
 LABEL = {
@@ -32,7 +33,7 @@ NOT_RUN = {
 
 
 def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None,
-          recorded_cost: Decimal | None = None) -> tuple[str, str]:
+          recorded_cost: Decimal | None = None, anchor: tuple[int, str] | None = None) -> tuple[str, str]:
     ledger = ctx.ledger
     rows = [ledger.case(cid) for cid in ctx.cases]
     rows = [r for r in rows if r]
@@ -127,5 +128,9 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
             n = len(rec.ex.problems_noticed)
             out.append(f"  - The reader noted {n} possible problem{'' if n == 1 else 's'} with it, listed in the trace.")
 
-    out += ["", "## Audit", "", f"- Trace: `{trace_path}`", f"- Check it has not been edited: `nightclerk verify-trace {trace_path}`"]
+    out += ["", "## Audit", "", f"- Trace: `{trace_path}`"]
+    if anchor:
+        out.append(f"- {anchor_line(*anchor)} This email is the copy outside the agent's hands: if the trace is "
+                   "edited, cut short or rewritten, `verify-trace` no longer finds that event.")
+    out.append(f"- Check it: `nightclerk verify-trace {trace_path}`")
     return subject, "\n".join(out) + "\n"

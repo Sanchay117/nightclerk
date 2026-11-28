@@ -41,7 +41,8 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
         out = r.stdout + r.stderr
         assert r.returncode == 0, out[-3000:]
         assert "4 paid (£5,908.40), 2 need you, 2 refused as fraud" in out, out[-3000:]
-        assert "hash chain intact" in out
+        flat = " ".join(out.split())  # rich wraps at 80 columns when captured
+        assert ": OK, " in flat and "hash chain intact, ends with run_end; its digest's head hash is in it" in flat
 
         k = _cli(env, "demo", "--llm", "replay", "--cassette", str(cassette), "--kill")
         out = k.stdout + k.stderr
@@ -51,7 +52,13 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
         assert "[KILLED] Nightclerk overnight run: 0 paid (£0.00)" in out, out[-3000:]
         assert "Nothing left the account" in out
         assert "kill --reset" in out
-        assert "Kill switch report" in out and "agent_signalled" in out and "bank_frozen" in out
+        flat = " ".join(out.split())
+        assert "Kill switch report" in flat and "SIGTERM sent to the agent at" in flat and "bank frozen" in flat
+        # Pressed the moment the first payment was scheduled, the kill lands inside the clerk's batch:
+        # the tool calls still queued are recorded as cancelled, not run.
+        assert "tool calls the agent had queued and did not run:" in flat, out[-3000:]
+        reports = list((Path(env["NIGHTCLERK_VAR"]) / "digests").glob("*.kill.json"))
+        assert len(reports) == 1
 
         s = _cli(env, "run", "--llm", "replay", "--cassette", str(cassette))
         assert s.returncode != 0 and "Kill switch is engaged" in (s.stdout + s.stderr)

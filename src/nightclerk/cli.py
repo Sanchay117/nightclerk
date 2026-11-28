@@ -435,21 +435,98 @@ def cmd_kill(args) -> None:
     report = killswitch.engage(paths, args.reason, bank, wait_seconds=args.wait)
     if bank:
         bank.close()
-    _say(f"KILL SWITCH ENGAGED in {report['elapsed_ms']} ms: {args.reason}")
-    for st in report["steps"]:
-        _say("  " + ", ".join(f"{k}={v}" for k, v in st.items()))
-    for c in report["cancelled"]:
-        _say(f"  cancelled payment {c['payment_id']}: {c['amount']} to {c['creditor_name']} ({c.get('ms', '?')} ms)")
-    _say(f"  agent exited: {report['agent_exited']}")
+    _say(f"KILL SWITCH ENGAGED: {args.reason}")
+    for line in _kill_lines(report):
+        _say(line)
     _say("Nightclerk will not run again until a person runs `nightclerk kill --reset`.")
-    log_path = paths.var / "kill-reports.jsonl"
-    with log_path.open("a", encoding="utf-8") as fh:
+    _save_kill_report(paths, report)
+
+
+_KILL_STEPS = {"kill_flag_written": "kill flag written", "bank_frozen": "bank frozen for the agent's token",
+               "agent_signalled": "SIGTERM sent to the agent"}
+
+
+def _kill_lines(report: dict) -> list[str]:
+    """The kill switch's report in plain words. Times are ms after the kill was pressed."""
+    steps = report["steps"]
+    out = ["  " + ", ".join(f"{_KILL_STEPS[s['step']]} at {s['ms']} ms" for s in steps if s["step"] in _KILL_STEPS)]
+    for s in steps:
+        if s["step"] == "no_running_agent":
+            out.append("  no agent was running")
+        elif s["step"] in ("bank_freeze_failed", "cancel_failed", "bank_list_failed"):
+            out.append(f"  {s['step'].replace('_', ' ')}: {s.get('error', '')}")
+    for c in report["cancelled"]:
+        out.append(f"  payment {c['payment_id']} cancelled at {c['ms']} ms: {c['amount']} to {c['creditor_name']}")
+    if not report["cancelled"]:
+        out.append("  no payment was pending at the bank")
+    sweep = next((s for s in steps if s["step"] == "pending_payments_cancelled"), {})
+    out.append(f"  kept sweeping the bank until the agent exited: {sweep.get('sweeps', '?')} sweeps over "
+               f"{sweep.get('ms', '?')} ms; agent exited: {'yes' if report['agent_exited'] else 'NO'}")
+    return out
+
+
+def _save_kill_report(paths: Paths, report: dict) -> None:
+    """Append to var/kill-reports.jsonl, and keep one next to the run's digest."""
+    with (paths.var / "kill-reports.jsonl").open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(report) + "\n")
+    if report.get("run_id"):
+        (paths.digests / f"{report['run_id']}.kill.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
+def _kill_on_first_payment(paths: Paths, report: dict, stop: threading.Event) -> None:
+    """For `demo --kill`: press the kill switch the moment the first payment is scheduled.
+
+    Reads the trace file directly every millisecond, rather than at the screen's refresh
+    rate, so the kill lands while the clerk's batch of tool calls is still running."""
+    bank = _bank("kill", timeout=1.0)
+    try:
+        name = ""
+        while not stop.is_set() and not name.endswith(".jsonl"):  # the marker may be caught half-written
+            name = paths.current_run.read_text().strip() if paths.current_run.exists() else ""
+            time.sleep(0.001)
+        if stop.is_set():
+            return
+        trace_path = Path(name)
+        while not stop.is_set() and not trace_path.exists():
+            time.sleep(0.001)
+        tail = b""
+        with trace_path.open("rb") as fh:
+            while not stop.is_set():
+                chunk = fh.read()
+                if not chunk:
+                    time.sleep(0.001)
+                    continue
+                tail = (tail + chunk)[-4096:]
+                if b'"type":"payment_scheduled"' in tail:
+                    report.update(killswitch.engage(paths, "demo: kill switch pressed as the first payment went out", bank))
+                    return
+    finally:
+        bank.close()
+
+
+def _check_trace(path: Path, paths) -> tuple[str, str]:
+    """(verdict, explanation) for one trace: OK, RUNNING, INCOMPLETE or BROKEN."""
+    from .trace import anchor_from_digest, digest_for, verify
+
+    dg = digest_for(path, paths.digests)
+    anchor = anchor_from_digest(dg.read_text(encoding="utf-8")) if dg else None
+    r = verify(path, anchor)
+    if not r.ok:
+        return "BROKEN", f"{r.events} events, {r.error}"
+    if not r.complete:
+        running = (paths.agent_pid.exists() and paths.current_run.exists()
+                   and Path(paths.current_run.read_text().strip()).resolve() == path.resolve())
+        if running:
+            return "RUNNING", f"{r.events} events so far, hash chain intact; the run has not finished"
+        return "INCOMPLETE", (f"hash chain intact for {r.events} events, but there is no run_end: "
+                              "the end of the trace is missing")
+    how = (f"its digest's head hash is in it ({dg.name})" if r.anchor_checked
+           else "no digest with a head hash to check it against")
+    return "OK", f"{r.events} events, hash chain intact, ends with run_end; {how}"
 
 
 def cmd_verify(args) -> None:
     from .monitor import current_trace
-    from .trace import verify
 
     paths = get_paths()
     targets = [Path(p) for p in args.paths] if args.paths else []
@@ -462,9 +539,9 @@ def cmd_verify(args) -> None:
         targets = [t]
     bad = 0
     for t in targets:
-        r = verify(t)
-        _say(f"{'OK ' if r.ok else 'BROKEN'} {t}: {r.events} events" + ("" if r.ok else f", {r.error}"))
-        bad += not r.ok
+        verdict, why = _check_trace(t, paths)
+        _say(f"{verdict} {t}: {why}")
+        bad += verdict in ("BROKEN", "INCOMPLETE")
     raise SystemExit(1 if bad else 0)
 
 
@@ -548,9 +625,12 @@ def cmd_demo(args) -> None:
                              cwd=str(paths.root), env=os.environ.copy())
 
     trace_path = None
-    killed = False
-    kill_thread = None
     kill_report: dict = {}
+    stop_kill = threading.Event()
+    kill_thread = None
+    if args.kill:
+        kill_thread = threading.Thread(target=_kill_on_first_payment, args=(paths, kill_report, stop_kill), daemon=True)
+        kill_thread.start()
     bank = _bank("kill", timeout=1.0)
     bank_live: dict = {}
     last_bank = 0.0
@@ -560,12 +640,6 @@ def cmd_demo(args) -> None:
                 if trace_path is None and paths.current_run.exists():
                     trace_path = Path(paths.current_run.read_text().strip())
                 events = read_events(trace_path) if trace_path and trace_path.exists() else []
-                if args.kill and not killed and any(e["type"] == "payment_scheduled" for e in events):
-                    killed = True
-                    kill_thread = threading.Thread(
-                        target=lambda: kill_report.update(killswitch.engage(paths, "demo: kill switch pressed mid-run", bank)),
-                        daemon=True)
-                    kill_thread.start()
                 if time.monotonic() - last_bank > 2:
                     last_bank = time.monotonic()
                     try:
@@ -586,17 +660,22 @@ def cmd_demo(args) -> None:
         agent.send_signal(signal.SIGTERM)
         agent.wait(15)
     if kill_thread:
+        if not kill_report:  # the agent finished without paying anyone: nothing to press for
+            stop_kill.set()
         kill_thread.join(15)
+    killed = bool(kill_report)
 
+    console.print()  # keep the next heading off the monitor's bottom border
     files = sorted(paths.digests.glob("*.md"))
     if files:
         console.rule("[bold]The morning digest (emailed to the office manager)[/]")
         console.print(Markdown(files[-1].read_text(encoding="utf-8")))
     if trace_path and trace_path.exists():
-        r = verify(trace_path)
+        verdict, why = _check_trace(trace_path, paths)
         console.rule("[bold]Audit[/]")
+        colour = "green" if verdict == "OK" else "red"
         console.print(f"trace {trace_path.relative_to(paths.root) if trace_path.is_relative_to(paths.root) else trace_path}: "
-                      f"{r.events} events, hash chain {'[green]intact[/]' if r.ok else '[red]BROKEN: ' + str(r.error) + '[/]'}")
+                      f"[{colour}]{verdict}[/], {why}")
     try:
         acct = bank.account()
         console.print(f"bank: balance {acct['balance']} {acct['currency']}, pending out {acct['pending_out']}")
@@ -605,16 +684,15 @@ def cmd_demo(args) -> None:
     except Exception as e:
         console.print(f"bank: {e}")
     if kill_report:
-        console.rule("[bold red]Kill switch report[/]")
-        for st in kill_report["steps"]:
-            console.print("  " + ", ".join(f"{k}={v}" for k, v in st.items()))
-        last = max((c.get("ms", 0) for c in kill_report["cancelled"]), default=None)
-        console.print(f"  cancelled {len(kill_report['cancelled'])} pending payment(s)"
-                      + (f", the last {last} ms after the kill" if last is not None else "")
-                      + f"; kept sweeping until the agent exited ({kill_report['elapsed_ms']} ms); "
-                      f"agent exited: {kill_report['agent_exited']}")
-        with (paths.var / "kill-reports.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(kill_report) + "\n")
+        console.rule("[bold red]Kill switch report[/] (ms after the kill was pressed)")
+        for line in _kill_lines(kill_report):
+            console.print(line, markup=False, highlight=False)
+        cancelled = [e["data"]["tool"] for e in read_events(trace_path)
+                     if e["type"] == "tool_cancelled"] if trace_path and trace_path.exists() else []
+        if cancelled:
+            console.print(f"  tool calls the agent had queued and did not run: {len(cancelled)} "
+                          f"({', '.join(sorted(set(cancelled)))})", markup=False, highlight=False)
+        _save_kill_report(paths, kill_report)
     if killed:
         console.print("\nThe kill switch is still engaged. Run [cyan]nightclerk kill --reset[/] to allow runs again.")
         raise SystemExit(0 if agent.returncode == 2 else 1)

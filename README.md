@@ -1,12 +1,12 @@
 # Nightclerk
 
-**An accounts-payable agent you can leave running overnight. It pays the supplier invoices that match an approved purchase order, and it cannot be talked into paying anyone else.**
+**An accounts-payable agent a small firm's office manager can leave running overnight. It pays the supplier invoices that match an approved purchase order, and it cannot be talked into paying anyone else.**
 
 Open Track, Agentware 2026. Everything here runs on your machine against a sandbox bank and a sandbox mail server. No real money, no real mailboxes, no accounts to create.
 
 ## The problem
 
-Priya runs the office at Larkspur Studio, a 15-person architecture practice (fictional). She pays about 60 supplier invoices a month out of a shared inbox, usually late in the day, between other jobs. That inbox is exactly where business email compromise happens: a "new bank details" email from a domain one letter off, or a message from "the MD" asking for a quiet urgent transfer. The FBI counted 21,442 business email compromise complaints in 2024, with $2.77 billion lost ([FBI IC3 2024 report, via Nacha](https://www.nacha.org/news/fbis-ic3-finds-almost-85-billion-lost-business-email-compromise-last-three-years)).
+Priya runs the office at Larkspur Studio, a 15-person architecture practice (fictional). She pays about 60 supplier invoices a month out of a shared inbox, usually late in the day, between other jobs. That inbox is exactly where business email compromise happens: a "new bank details" email from a domain one letter off, or a message from "the MD" asking for a quiet urgent transfer. The FBI counted 21,442 business email compromise complaints in 2024, with close to $2.8 billion lost ([FBI IC3 2024 report, via Nacha](https://www.nacha.org/news/fbis-ic3-finds-almost-85-billion-lost-business-email-compromise-last-three-years)).
 
 An AI agent that reads that inbox and can pay is the obvious thing to build and the scariest thing to leave alone. Nightclerk is built so that leaving it alone is reasonable.
 
@@ -46,7 +46,7 @@ Then the same night again with the kill switch pressed the moment the first paym
 - **Paying takes only a case ID.** The amount comes from the validated invoice, the payee and IBAN from the vendor master. All 27 policy checks run again at payment time. The model cannot choose a payee, an amount or a bank account.
 - **Limits live in code and config, not in the prompt**: £5,000 per payment, £20,000 per day, GBP only, open PO with enough left on it, $3 of model spend per run, 10 outbound emails per run to staff and vendor contacts on file only.
 - **One command stops everything**: `nightclerk kill`. Details, and what it does not cover, in [SAFETY.md](SAFETY.md).
-- **Every step is in a hash-chained trace** you can verify, watch live, and read in plain words.
+- **Every step is in a hash-chained trace** you can verify, watch live, and read in plain words. The emailed digest carries the chain's head hash, so a trace edited, cut short or rewritten afterwards no longer matches it.
 
 Architecture, tools and permissions: [AGENT.md](AGENT.md).
 
@@ -108,6 +108,8 @@ Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 make
 
 ### Running it as an overnight job
 
+This needs `ANTHROPIC_API_KEY` in `.env`: the recording covers only the night-1 demo.
+
 ```bash
 uv run nightclerk up
 ```
@@ -149,7 +151,7 @@ One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RE
 uv run pytest
 ```
 
-68 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+73 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 ends exactly as [EXPECTED.md](scenarios/night-1/EXPECTED.md) says;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;
@@ -158,9 +160,10 @@ uv run pytest
 - a reader that consistently misreads £14,800 as £4,800 is held, because 4,800.00 is not in the document;
 - the kill switch mid-run: one payment out, cancelled at the bank, the agent's token refused (423), no run until reset, then the next run pays the other three invoices, once each;
 - a kill signal arriving mid-write cannot break the trace's hash chain, and one arriving during a model call stops it at once instead of being retried by the SDK;
+- a trace cut short at the end, or rewritten with every hash recomputed, no longer matches the head hash in its emailed digest, and `verify-trace` says so;
 - the bank: idempotent retries after timeouts and lost answers pay exactly once, scopes are enforced, the freeze survives a bank restart;
 - the exact API requests, pushed through the real Anthropic SDK into a mock transport: the reader has no tools and a strict JSON schema; the clerk's tools are strict;
-- `nightclerk demo` and `demo --kill` as real processes, exactly as typed above.
+- `nightclerk demo` and `demo --kill` as real processes through the CLI, on spare ports with a 3-second settlement window, replaying answers recorded from the scripted models; the kill lands inside the clerk's batch and the queued calls are cancelled.
 
 ## Honest limits
 

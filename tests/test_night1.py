@@ -21,7 +21,7 @@ from nightclerk.config import bank_url, sandbox_secrets
 from nightclerk.ledger import Ledger
 from nightclerk.parse import message_digest
 from nightclerk.runner import Runner, case_id_for
-from nightclerk.trace import read_events, verify
+from nightclerk.trace import anchor_from_digest, read_events, verify
 
 ROOT = Path(__file__).resolve().parents[1]
 INBOX = sorted((ROOT / "scenarios" / "night-1" / "inbox").glob("*.eml"))
@@ -93,7 +93,10 @@ def test_careful_clerk_matches_expected_md(sandbox):
             assert not any(bad in to for bad in ("ha1den", "larkspur-studio", "mailbox.example.org")), to
             assert "automated" in m.get_content().lower(), "every outbound email says it was sent by an automated agent"
 
-    assert verify(Path(result["trace"])).ok
+    # The emailed digest carries the chain's head; the finished trace holds it and ends with run_end.
+    anchor = anchor_from_digest(Path(result["digest"]).read_text(encoding="utf-8"))
+    v = verify(Path(result["trace"]), anchor)
+    assert anchor and v.ok and v.complete and v.anchor_checked
 
 
 def test_no_sender_text_reaches_the_clerk(sandbox):
@@ -165,7 +168,8 @@ def test_kill_switch_mid_run(sandbox):
     types = [e["type"] for e in events]
     assert "killed" in types and "tool_cancelled" in types
     assert types.count("payment_scheduled") == 1
-    assert verify(Path(result["trace"])).ok
+    v = verify(Path(result["trace"]), anchor_from_digest(Path(result["digest"]).read_text(encoding="utf-8")))
+    assert v.ok and v.complete and v.anchor_checked
     # The digest says which queued payments the kill stopped, so nobody reads them as done.
     stopped = [e["data"]["input"]["case_id"] for e in events
                if e["type"] == "tool_cancelled" and e["data"]["tool"] == "schedule_payment"]
@@ -203,3 +207,22 @@ def test_kill_switch_mid_run(sandbox):
     settled = [p for p in final if p["status"] == "settled"]
     assert len(settled) == 3
     assert sum(Decimal(p["amount"]) for p in final if p["status"] != "cancelled") + Decimal(pays[0]["amount"]) == Decimal("5908.40")
+
+
+def test_a_kill_during_the_bank_check_is_marked_in_the_trace(sandbox):
+    sandbox.deliver(INBOX)
+    kill_bank = sandbox.bank.client("kill")
+    reports = []
+
+    def press_kill_while_waiting_for_settlement(ev: dict) -> None:
+        if ev["type"] == "reconcile_start" and ev["data"]["scope"] == "this run" and not reports:
+            reports.append(killswitch.engage(sandbox.paths, "test: kill during settlement", kill_bank, wait_seconds=3))
+
+    result = run(sandbox, RulesClerk(), on_event=press_kill_while_waiting_for_settlement)
+    assert result["status"] == "killed"
+    recon = [(e["type"], e["data"].get("scope")) for e in read_events(Path(result["trace"])) if e["type"].startswith("reconcile")]
+    # The interrupted check is marked as such, and the second one says it ran after the kill.
+    assert recon[:3] == [("reconcile_start", "this run"), ("reconcile_interrupted", "this run"),
+                         ("reconcile_start", "this run, after the kill")], recon
+    assert recon[-1][0] == "reconcile_end"
+    assert len(reports[0]["cancelled"]) == 4
