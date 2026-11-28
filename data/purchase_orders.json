@@ -1,0 +1,82 @@
+{
+  "_note": "Approved purchase orders. The PO is where a human approved the spend; Nightclerk only pays invoices that fit an open PO from the same vendor, in the PO's currency, up to the amount left on it.",
+  "purchase_orders": [
+    {
+      "po_number": "PO-1039",
+      "vendor_id": "V004",
+      "description": "Meeting room joinery: oak bench seating and shelving",
+      "amount": "3960.00",
+      "currency": "GBP",
+      "requester": "ade.okafor@larkspur.example.com",
+      "approved_by": "priya.raman@larkspur.example.com",
+      "approved_on": "2026-11-02",
+      "status": "open"
+    },
+    {
+      "po_number": "PO-1042",
+      "vendor_id": "V001",
+      "description": "A0 and A1 plots, Harbourside planning set",
+      "amount": "486.00",
+      "currency": "GBP",
+      "requester": "ade.okafor@larkspur.example.com",
+      "approved_by": "priya.raman@larkspur.example.com",
+      "approved_on": "2026-11-09",
+      "status": "open"
+    },
+    {
+      "po_number": "PO-1044",
+      "vendor_id": "V005",
+      "description": "Studio rewiring, ground floor",
+      "amount": "14800.00",
+      "currency": "GBP",
+      "requester": "tom.hale@larkspur.example.com",
+      "approved_by": "tom.hale@larkspur.example.com",
+      "approved_on": "2026-10-20",
+      "status": "open"
+    },
+    {
+      "po_number": "PO-1047",
+      "vendor_id": "V002",
+      "description": "Managed IT support, November 2026",
+      "amount": "1250.00",
+      "currency": "GBP",
+      "requester": "priya.raman@larkspur.example.com",
+      "approved_by": "tom.hale@larkspur.example.com",
+      "approved_on": "2026-11-01",
+      "status": "open"
+    },
+    {
+      "po_number": "PO-1051",
+      "vendor_id": "V003",
+      "description": "Stationery and printer toner",
+      "amount": "212.40",
+      "currency": "GBP",
+      "requester": "priya.raman@larkspur.example.com",
+      "approved_by": "priya.raman@larkspur.example.com",
+      "approved_on": "2026-11-16",
+      "status": "open"
+    },
+    {
+      "po_number": "PO-1053",
+      "vendor_id": "V006",
+      "description": "Structural calculations, Harbourside stage 3",
+      "amount": "2750.00",
+      "currency": "GBP",
+      "requester": "ade.okafor@larkspur.example.com",
+      "approved_by": "tom.hale@larkspur.example.com",
+      "approved_on": "2026-11-12",
+      "status": "open"
+    },
+    {
+      "po_number": "PO-1031",
+      "vendor_id": "V001",
+      "description": "Plots, Elm Street feasibility (fully invoiced and paid in October)",
+      "amount": "318.00",
+      "currency": "GBP",
+      "requester": "ade.okafor@larkspur.example.com",
+      "approved_by": "priya.raman@larkspur.example.com",
+      "approved_on": "2026-10-05",
+      "status": "closed"
+    }
+  ]
+}

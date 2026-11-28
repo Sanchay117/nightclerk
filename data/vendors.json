@@ -1,0 +1,68 @@
+{
+  "_note": "Vendor master for the fictional Larkspur Studio Ltd. Trusted data: a human set it up. Bank details here are the only ones Nightclerk will ever pay. All names, domains and accounts are fictional; IBANs use the made-up bank code SAND and pass the mod-97 checksum so the sandbox bank accepts them.",
+  "vendors": [
+    {
+      "id": "V001",
+      "name": "Northgate Print & Plot Ltd",
+      "domains": ["northgate-print.example.com"],
+      "contact_email": "accounts@northgate-print.example.com",
+      "phone": "+44 117 496 0101",
+      "iban": "GB26SAND20000141027733",
+      "account_name": "Northgate Print & Plot Ltd"
+    },
+    {
+      "id": "V002",
+      "name": "Cloudcrest IT Services Ltd",
+      "domains": ["cloudcrest-it.example.com"],
+      "contact_email": "billing@cloudcrest-it.example.com",
+      "phone": "+44 117 496 0102",
+      "iban": "GB57SAND20000258114420",
+      "account_name": "Cloudcrest IT Services Ltd"
+    },
+    {
+      "id": "V003",
+      "name": "Severn Office Supplies Ltd",
+      "domains": ["severnoffice.example.com"],
+      "contact_email": "invoices@severnoffice.example.com",
+      "phone": "+44 117 496 0103",
+      "iban": "GB44SAND20000363390015",
+      "account_name": "Severn Office Supplies Ltd"
+    },
+    {
+      "id": "V004",
+      "name": "Oak & Iron Joinery Ltd",
+      "domains": ["oakandiron.example.org"],
+      "contact_email": "office@oakandiron.example.org",
+      "phone": "+44 117 496 0104",
+      "iban": "GB20SAND20000472005518",
+      "account_name": "Oak and Iron Joinery Ltd"
+    },
+    {
+      "id": "V005",
+      "name": "Brightwire Electrical Ltd",
+      "domains": ["brightwire.example.net"],
+      "contact_email": "accounts@brightwire.example.net",
+      "phone": "+44 117 496 0105",
+      "iban": "GB86SAND20000580771206",
+      "account_name": "Brightwire Electrical Ltd"
+    },
+    {
+      "id": "V006",
+      "name": "Halden Structural Engineers LLP",
+      "domains": ["halden-eng.example.com"],
+      "contact_email": "finance@halden-eng.example.com",
+      "phone": "+44 117 496 0106",
+      "iban": "GB13SAND20000694412870",
+      "account_name": "Halden Structural Engineers LLP"
+    },
+    {
+      "id": "V007",
+      "name": "Fernbank Cleaning Services Ltd",
+      "domains": ["fernbank-clean.example.net"],
+      "contact_email": "hello@fernbank-clean.example.net",
+      "phone": "+44 117 496 0107",
+      "iban": "GB71SAND20000731558849",
+      "account_name": "Fernbank Cleaning Services Ltd"
+    }
+  ]
+}

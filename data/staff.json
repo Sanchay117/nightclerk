@@ -1,0 +1,8 @@
+{
+  "_note": "Internal people Nightclerk may email. Nobody else inside the company is a valid recipient.",
+  "staff": [
+    {"email": "priya.raman@larkspur.example.com", "name": "Priya Raman", "role": "Office manager, owns accounts payable"},
+    {"email": "tom.hale@larkspur.example.com", "name": "Tom Hale", "role": "Managing director"},
+    {"email": "ade.okafor@larkspur.example.com", "name": "Ade Okafor", "role": "Project architect"}
+  ]
+}

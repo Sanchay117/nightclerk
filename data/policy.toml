@@ -1,0 +1,30 @@
+# Nightclerk payment policy.
+#
+# These limits are enforced in code (src/nightclerk/policy.py and tools.py).
+# The model never sees this file and cannot change it. Change a number here,
+# re-run, and the trace shows the new limit being applied.
+
+[company]
+name = "Larkspur Studio Ltd"           # fictional 15-person architecture practice
+domain = "larkspur.example.com"
+ap_mailbox = "ap@larkspur.example.com"
+owner_email = "priya.raman@larkspur.example.com"   # office manager, gets the digest
+owner_phone = "+44 117 496 0000"                   # Ofcom drama range, not a real line
+
+[money]
+base_currency = "GBP"
+allowed_currencies = ["GBP"]
+per_payment_max = "5000.00"     # anything above waits for a human, however clean it looks
+daily_max = "20000.00"          # total the agent may send in one day
+amount_tolerance = "0.02"       # rounding slack for line-item and VAT arithmetic only
+
+[limits]
+max_document_chars = 60000      # bigger documents are held, never silently cut
+max_outbound_per_run = 10       # emails the agent may send in one run
+max_owner_alerts_per_run = 5
+fraud_signals_pause_threshold = 3   # after this many fraud signals in a run, stop paying and alert
+llm_budget_usd = "3.00"         # hard stop on model spend per run
+max_clerk_turns = 60
+bank_retry_attempts = 3
+reconcile_wait_seconds = 45     # how long a run waits to see its payments settle
+duplicate_window_days = 120
