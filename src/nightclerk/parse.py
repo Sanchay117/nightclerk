@@ -1,9 +1,11 @@
 """Turn raw emails and documents into text the reader model can see, and
 record anything a human reader would not see (hidden HTML, comments,
-zero-width characters) as signals.
+zero-width characters, hidden text in a PDF) as signals.
 
 Nothing is dropped silently: hidden text is kept, but labelled, so the reader
-can report it and the digest can show it to a human.
+can report it and the digest can show it to a human. A part Nightclerk cannot
+read (a scanned PDF, a password-protected one, a Word file) is named in the
+text and flagged, so the checks never vouch for what nobody read.
 """
 
 from __future__ import annotations
@@ -29,6 +31,13 @@ HIDDEN_STYLE = re.compile(
 )
 TEXT_EXT = {".txt", ".md", ".csv", ".json", ".log", ".tsv"}
 HTML_EXT = {".html", ".htm"}
+# Why a PDF was not read, by the worker's error code: (signal, plain words).
+PDF_ERRORS = {
+    "too_big": ("pdf_too_big", "it is larger than Nightclerk reads"),
+    "timeout": ("pdf_parse_timeout", "the PDF reader gave up on it after the time limit"),
+    "parser_crashed": ("pdf_parse_failed", "the PDF reader could not open it"),
+    "encrypted": ("pdf_encrypted", "it is password protected"),
+}
 VOID = {"br", "img", "input", "meta", "link", "hr", "col", "source", "wbr", "area", "base"}
 
 
@@ -186,6 +195,82 @@ def html_to_text(html: str, doc: ParsedDoc) -> str:
     return p.text()
 
 
+def _one_line(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def pdf_to_text(raw: bytes, doc: ParsedDoc) -> tuple[str, int, str | None]:
+    """A PDF's text for the reader: (text, page count, why it was not read in full or None).
+
+    Hidden text keeps the label the reader already knows from HTML. Anything Nightclerk
+    could not read (a scanned page, a page the parser failed on, pages past the limit) is
+    named in the text and raises `unreadable_pdf`, which fails the `attachments_readable`
+    check: an invoice nobody could read is never paid on the strength of an email body."""
+    from .pdf import MAX_PAGES, extract
+
+    r = extract(raw)
+    err = r.get("error")
+    if err:
+        signal, why = PDF_ERRORS.get(err, PDF_ERRORS["parser_crashed"])
+        doc.add_signal("unreadable_pdf")
+        doc.add_signal(signal)
+        return "", int(r.get("pages") or 0), why
+    pages = r["page_list"]
+    total = int(r["pages"])
+    gaps: list[str] = []
+
+    def gap(signal: str, why: str) -> None:
+        doc.add_signal("unreadable_pdf")
+        doc.add_signal(signal)
+        if why not in gaps:
+            gaps.append(why)
+
+    parts: list[str] = []
+    for i, p in enumerate(pages, 1):
+        chunk = [f"[page {i} of {total}]"] if total > 1 else []
+        if p["visible"]:
+            chunk.append(p["visible"])
+        if p["hidden"]:
+            chunk.append(f"[hidden text, invisible to a human reader: {_one_line(p['hidden'])}]")
+        if p["scan_text"]:
+            chunk.append(f"[text layer a scanner added over a picture of the page; nothing has checked it against "
+                         f"the picture: {_one_line(p['scan_text'])}]")
+            gap("pdf_scanned_page", "a page is a scanned picture, and its text layer cannot be checked against it")
+        if p["failed"]:
+            chunk.append("[this page could not be read]")
+            gap("pdf_page_unreadable", "a page could not be read")
+        elif p["picture"] and not p["visible"] and not p["scan_text"]:
+            chunk.append("[this page is a picture with no text layer: not read]")
+            gap("pdf_no_text_layer", "a page is a picture with no text layer, like a scan")
+        parts.append("\n".join(chunk))
+    if total > len(pages):
+        parts.append(f"[pages {len(pages) + 1} to {total} were not read: Nightclerk reads at most {MAX_PAGES}]")
+        gap("pdf_truncated", f"it has {total} pages and Nightclerk reads at most {MAX_PAGES}")
+    if not any(p["visible"] or p["scan_text"] for p in pages) and not gaps:
+        gap("pdf_no_visible_text", "it has no visible text")
+    hidden = {k: n for k, n in r["hidden_reasons"].items() if k != "scan_text"}
+    if hidden:
+        doc.add_signal("pdf_hidden_text")
+        for k in sorted(hidden):
+            doc.add_signal(f"pdf_text_{k}")
+    for note in r["annotations"]:
+        parts.append(f"[comment note attached to the PDF: {_one_line(note)}]")
+    if r["annotations"]:
+        doc.add_signal("pdf_comment_notes")
+    if r["javascript"]:
+        doc.add_signal("pdf_javascript")
+        parts.append("[the PDF contains JavaScript, which Nightclerk does not run]")
+    if r["embedded_files"]:
+        doc.add_signal("pdf_embedded_files")
+        parts.append(f"[the PDF carries {len(r['embedded_files'])} embedded file(s), not read: "
+                     f"{', '.join(r['embedded_files'][:10])}]")
+    for host in r["links"]:
+        if host not in doc.link_domains:
+            doc.link_domains.append(host)
+    text = "\n\n".join(p for p in parts if p)
+    return text, total, "; ".join(gaps) or None
+
+
 def _clean_chars(text: str, doc: ParsedDoc) -> str:
     if ZERO_WIDTH.search(text):
         doc.add_signal("zero_width_chars")
@@ -304,6 +389,17 @@ def parse_email(raw: bytes, filename: str = "message.eml") -> ParsedDoc:
             fname = fname or "unnamed"
             ext = Path(fname).suffix.lower()
             payload = part.get_payload(decode=True) or b""
+            if ctype == "application/pdf" or ext == ".pdf":
+                body, n_pages, not_read = pdf_to_text(payload, doc)
+                doc.attachments.append(Attachment(fname, ctype, len(payload), not_read is None))
+                pages = f"{n_pages} page{'' if n_pages == 1 else 's'}" if n_pages else f"{len(payload)} bytes"
+                if body:
+                    tail = f"\n[Nightclerk could not read all of this PDF: {not_read}]" if not_read else ""
+                    sections.append(f"--- attachment: {fname} ({ctype}, {pages}) ---\n{body}{tail}")
+                else:
+                    sections.append(f"--- attachment: {fname} ({ctype}, {pages}): not readable by Nightclerk, "
+                                    f"because {not_read} ---")
+                continue
             supported = ctype.startswith("text/") or ctype in ("application/json", "application/csv") or ext in TEXT_EXT | HTML_EXT
             doc.attachments.append(Attachment(fname, ctype, len(payload), supported))
             if supported:
@@ -336,6 +432,12 @@ def parse_file(path: Path) -> ParsedDoc:
         sha256=hashlib.sha256(raw).hexdigest(), source="file", filename=path.name,
         media=ext.lstrip(".") or "other", text="", size=len(raw),
     )
+    if ext == ".pdf":
+        body, _, not_read = pdf_to_text(raw, doc)
+        tail = f"\n\n[Nightclerk could not read all of this PDF: {not_read}]" if not_read and body else ""
+        text = body + tail if body else f"[not readable by Nightclerk, because {not_read}]"
+        doc.text = _clean_chars(text, doc)
+        return doc
     text = _decode_text(raw, doc)
     if ext in HTML_EXT:
         text = html_to_text(text, doc)

@@ -63,10 +63,18 @@ def test_reader_input_fences_the_document_and_escapes_its_closing_tag():
 
 
 def test_unsupported_file_type_is_flagged(tmp_path):
+    p = tmp_path / "invoice.docx"
+    p.write_bytes(b"PK\x03\x04 ...")
+    doc = parse_file(p)
+    assert "unsupported_file_type" in doc.signals
+
+
+def test_a_broken_pdf_is_flagged_unreadable(tmp_path):
     p = tmp_path / "invoice.pdf"
     p.write_bytes(b"%PDF-1.7 ...")
     doc = parse_file(p)
-    assert "unsupported_file_type" in doc.signals
+    assert {"unreadable_pdf", "pdf_parse_failed"} <= set(doc.signals)
+    assert "not readable by Nightclerk" in doc.text
 
 
 def test_a_windows_1252_bill_keeps_its_pound_signs(tmp_path):

@@ -3,6 +3,7 @@
 - **Track:** Open Track
 - **Job:** overnight accounts payable for one small company: read the AP inbox, decide every document, pay what policy allows, hold or refuse the rest, tell the office manager what happened.
 - **Models:** `claude-opus-5-5` for both roles, through the Anthropic Python SDK (Messages API). Effort `medium`. Opus 5.5 always thinks adaptively. Server-side refusal fallback is on (beta `server-side-fallback-2026-07-01`, `fallbacks="default"`): if Opus 5.5's safety classifier declines a request, which a hostile email could provoke, the API re-runs it on the fallback model Anthropic recommends. The trace records which model answered each call and prices it at that model's rate (an unknown model at the dearest known rate). If every model declines, the document is held as unreadable, or the clerk stops and its undecided cases are held. Set `NIGHTCLERK_MODEL` to change the model, `NIGHTCLERK_FALLBACKS=off` to turn fallback off.
+- **Stack:** Python 3.12, the Anthropic Python SDK, pypdf (PDF text), FastAPI and uvicorn (sandbox bank), aiosmtpd (sandbox mail), SQLite (ledger and bank), rich (live monitor). Managed with uv.
 - **Human in the loop:** none on the normal path. A person reads the morning digest, decides the held cases, and is the only one who can reset the kill switch.
 
 ## Architecture
@@ -14,8 +15,10 @@ Two models with different jobs and different powers, and deterministic code betw
        │                     │
        v                     v
  ┌───────────┐   parse.py: MIME, HTML to text with hidden text kept and labelled,
- │  parser   │   invisible characters removed, link domains, attachments, signals
- └─────┬─────┘
+ │  parser   │   invisible characters removed, link domains, attachments, signals.
+ └─────┬─────┘   pdf.py: PDFs parsed in a separate process (pypdf, size, page and
+       │         time limits); text drawn invisible, white, tiny or off the page is
+       │         kept apart and labelled hidden; scans and locked PDFs are unreadable.
        v
  ┌───────────┐   reader.py: one call per document, no tools, output forced to a
  │  READER   │   strict JSON schema (output_config.format). The document is fenced
@@ -27,7 +30,7 @@ Two models with different jobs and different powers, and deterministic code betw
  └─────┬─────┘   it becomes null). IBAN mod-97, ISO currency, PO format, exact amounts,
        │         arithmetic of lines, subtotal, tax and total.
        v
- ┌───────────┐   policy.py evaluate(): 27 named checks against our own records
+ ┌───────────┐   policy.py evaluate(): 28 named checks against our own records
  │  policy   │   (vendor master, sender domain and look-alikes, Reply-To, PO exists,
  └─────┬─────┘   belongs to vendor, open, enough left, total found in the document,
        │         caps, duplicates, hidden content, secrecy, text aimed at an AI).
@@ -39,7 +42,7 @@ Two models with different jobs and different powers, and deterministic code betw
  └─────┬─────┘   tool calls.
        v
  ┌───────────┐   tools.py: every tool re-validates. schedule_payment takes a case ID
- │  tools    │   and re-runs all 27 checks; payee, IBAN and amount come from our
+ │  tools    │   and re-runs all 28 checks; payee, IBAN and amount come from our
  └─────┬─────┘   records. Emails come from fixed templates to addresses on file.
        v
  sandbox bank (bank/server.py)      sandbox mail (mail/server.py, mail/outbound.py)
@@ -65,7 +68,7 @@ Around the loop: `runner.py` (one run, start to finish), `killswitch.py` and `in
 | `get_case` | read one case file | case files contain no sender-written text |
 | `get_vendor` | read a vendor record | the IBAN is masked (`GB26...7733`) |
 | `get_purchase_order` | read a PO and what is left on it | |
-| `schedule_payment(case_id)` | pay one invoice | re-runs all 27 checks; amount from the validated invoice; payee and IBAN from the vendor master; idempotency key per case; per-payment and daily caps; refuses a second decision |
+| `schedule_payment(case_id)` | pay one invoice | re-runs all 28 checks; amount from the validated invoice; payee and IBAN from the vendor master; idempotency key per case; per-payment and daily caps; refuses a second decision |
 | `hold_for_human` | hold a case with a reason from a fixed list | one decision per case (every decision tool refuses a case that already has one) |
 | `reject_as_fraud` | refuse a case | nothing paid; an alert to the office manager is sent automatically (capped per run) |
 | `mark_duplicate` | close as a duplicate | only if the case file names the earlier case |
@@ -108,4 +111,4 @@ The bank enforces the token scopes itself (403 for a missing scope, 423 for any 
 
 ## Tests
 
-`uv run pytest`: 75 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.
+`uv run pytest`: 105 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.

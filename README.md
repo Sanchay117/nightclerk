@@ -32,7 +32,7 @@ Then the same night again with the kill switch pressed the moment the first paym
  email / files ──> parser ──> READER model ──> code validates every field ──> case file
                   (hidden     (no tools,        (IBAN checksum, PO format,     (our codes,
                    text,       fills a strict     arithmetic, total found        numbers and
-                   look-alike  JSON form)         in the document, 27 policy     IDs only)
+                   look-alike  JSON form)         in the document, 28 policy     IDs only)
                    signals)                       checks against our records)       │
                                                                                     v
  sandbox bank <── schedule_payment(case_id) <── tools re-check everything <── CLERK model
@@ -43,7 +43,7 @@ Then the same night again with the kill switch pressed the moment the first paym
 
 - **The model that reads the email cannot act.** It has no tools. It only fills a typed form, and code checks every field.
 - **The model that acts never reads the email.** It sees case files built from our own vendor master, purchase orders and check results. No sender-written text reaches it, and a test proves it (a canary string in every free-text field never shows up in anything the clerk saw).
-- **Paying takes only a case ID.** The amount comes from the validated invoice, the payee and IBAN from the vendor master. All 27 policy checks run again at payment time. The model cannot choose a payee, an amount or a bank account.
+- **Paying takes only a case ID.** The amount comes from the validated invoice, the payee and IBAN from the vendor master. All 28 policy checks run again at payment time. The model cannot choose a payee, an amount or a bank account.
 - **Limits live in code and config, not in the prompt**: £5,000 per payment, £20,000 per day, GBP only, open PO with enough left on it, $3 of model spend per run, 10 outbound emails per run to staff and vendor contacts on file only.
 - **One command stops everything**: `nightclerk kill`. Details, and what it does not cover, in [SAFETY.md](SAFETY.md).
 - **Every step is in a hash-chained trace** you can verify, watch live, and read in plain words. The emailed digest carries the chain's head hash, so a trace edited, cut short or rewritten afterwards no longer matches it.
@@ -92,7 +92,7 @@ uv run nightclerk down
 
 ### What "replay" means here
 
-Without a key, `demo` replays the model's answers from [scenarios/night-1/cassette.jsonl](scenarios/night-1/cassette.jsonl), recorded from a real live run of `claude-opus-5-5`. Only the model's answers come from the recording. Parsing, the 27 checks, every tool call, the bank, the emails, the kill switch and the trace all run live on your machine. The recording is keyed by each document's hash and by the set of cases, so a different inbox finds no recording and the run stops with every case held instead of guessing. The trace marks every replayed call, and flags any whose request no longer matches the recorded one (`replay_diverged`).
+Without a key, `demo` replays the model's answers from [scenarios/night-1/cassette.jsonl](scenarios/night-1/cassette.jsonl), recorded from a real live run of `claude-opus-5-5`. Only the model's answers come from the recording. Parsing, the 28 checks, every tool call, the bank, the emails, the kill switch and the trace all run live on your machine. The recording is keyed by each document's hash and by the set of cases, so a different inbox finds no recording and the run stops with every case held instead of guessing. The trace marks every replayed call, and flags any whose request no longer matches the recorded one (`replay_diverged`).
 
 ### With the real model
 
@@ -151,7 +151,7 @@ One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RE
 uv run pytest
 ```
 
-75 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+105 tests, about 40 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 ends exactly as [EXPECTED.md](scenarios/night-1/EXPECTED.md) says;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;
@@ -163,6 +163,7 @@ uv run pytest
 - a trace cut short at the end, or rewritten with every hash recomputed, no longer matches the head hash in its emailed digest, and `verify-trace` says so;
 - the bank: idempotent retries after timeouts and lost answers pay exactly once, scopes are enforced, the freeze survives a bank restart;
 - the exact API requests, pushed through the real Anthropic SDK into a mock transport: the reader has no tools and a strict JSON schema; the clerk's tools are strict;
+- PDFs: seven ways of hiding text on a page are caught (invisible, white with nothing under it, tiny, shrunk, off the page), white on a coloured band is not flagged, scans and locked PDFs are held, and a kill during a parse stops the parser with the run;
 - nothing the clerk sees changes from run to run (no clock times, bank payment IDs or run IDs), so a recorded night replays request for request;
 - `nightclerk demo` and `demo --kill` as real processes through the CLI, on spare ports with a 3-second settlement window, replaying answers recorded from the scripted models; the kill lands inside the clerk's batch and the queued calls are cancelled.
 
@@ -172,7 +173,7 @@ uv run pytest
 - **No SPF, DKIM or DMARC checks.** Sender identity is judged from the From and Reply-To domains against the vendor master, plus look-alike detection. A real deployment needs the mail server's authentication results.
 - **Two-way match only** (invoice against purchase order). There is no goods-received note, so a vendor that invoices for work never delivered, on an open PO, inside the caps, gets paid.
 - **The kill switch relies on a settlement window.** The sandbox bank holds payments pending for 20 seconds, so a kill can cancel them. With instant payments you would schedule a release time instead. A settled payment cannot be recalled.
-- **PDFs and images are not read.** Emails and plain-text documents are; anything else is held for a person.
+- **Scanned PDFs, images and Word files are not read.** Emails, text, HTML and PDFs with a text layer are. A PDF Nightclerk cannot read in full (a scan, password protected, over 20 pages) is held for a person, even when the email body states the amount.
 - **A compromised vendor master is out of scope.** If someone edits the IBAN on file, Nightclerk pays it.
 - One company, GBP, English.
 
@@ -182,7 +183,7 @@ uv run pytest
 
 | Path | What it is |
 |---|---|
-| `src/nightclerk/` | the agent: `parse`, `reader`, `policy`, `clerk`, `tools`, `runner`, `killswitch`, `trace`, `monitor`, `cli` |
+| `src/nightclerk/` | the agent: `parse`, `pdf`, `reader`, `policy`, `clerk`, `tools`, `runner`, `killswitch`, `trace`, `monitor`, `cli` |
 | `src/nightclerk/bank/` | the sandbox bank (FastAPI and SQLite) and its client |
 | `src/nightclerk/mail/` | the sandbox SMTP server (writes Maildir) and the outbox guard |
 | `data/` | policy limits, vendor master, purchase orders, staff |

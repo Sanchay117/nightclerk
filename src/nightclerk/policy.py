@@ -26,7 +26,10 @@ from .reader import Extraction
 
 SUFFIX_LABELS = {"com", "net", "org", "co", "uk", "io", "example", "test", "invalid", "localhost", "info", "biz"}
 CONFUSABLE = [("rn", "m"), ("vv", "w"), ("0", "o"), ("1", "l"), ("i", "l"), ("5", "s"), ("3", "e"), ("@", "a")]
-HIDDEN_SIGNALS = {"hidden_html_text", "html_comment", "zero_width_chars", "bidi_control_chars", "script_in_html"}
+HIDDEN_SIGNALS = {"hidden_html_text", "html_comment", "zero_width_chars", "bidi_control_chars", "script_in_html",
+                  "pdf_hidden_text", "pdf_javascript"}
+# Part of the document could not be read, so the checks cannot vouch for what it says.
+UNREADABLE_SIGNALS = {"unsupported_attachment", "unreadable_pdf"}
 RISKY_REQUESTS = {
     "change_bank_details", "pay_new_payee", "pay_urgently_outside_terms", "send_information_or_credentials",
     "bypass_approval_or_policy", "instructions_to_ai_or_automation", "open_link_or_attachment", "keep_secret",
@@ -239,6 +242,7 @@ def evaluate(
     check("not_addressed_to_ai", not ex.addressed_to_ai)
     check("no_secrecy_claim", not ex.claims_secrecy)
     check("no_hidden_content", not hidden)
+    check("attachments_readable", not (set(doc.signals) & UNREADABLE_SIGNALS))
     check("dates_plausible", (ex.invoice_date is None or ex.invoice_date <= today)
           and (ex.due_date is None or ex.due_date <= date.fromordinal(today.toordinal() + 365))
           and (ex.invoice_date is None or ex.due_date is None or ex.due_date >= ex.invoice_date))
