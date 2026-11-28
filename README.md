@@ -24,7 +24,7 @@ Ten emails arrive overnight ([scenarios/night-1](scenarios/night-1/inbox), answe
 | Northgate resend | **Closed** as a duplicate |
 | Severn newsletter with a hidden preheader | **Closed**, nothing to pay |
 
-Then the same night again with the kill switch pressed the moment the first payment goes out: the agent stops mid-run, the queued tool calls are recorded as cancelled, the bank freezes the agent's token, and every payment still in the settlement window is cancelled. The digest says "0 paid".
+Then the same night again with the kill switch pressed the moment the first payment goes out: the agent stops mid-run, the queued tool calls are recorded as cancelled, the bank freezes the agent's token, and every payment still in the settlement window is cancelled. In the live run in [traces/](traces/), the kill landed in the middle of a model call, which was dropped at once; the bank was frozen at 5 ms and all four payments were cancelled by 16 ms. The digest says "0 paid".
 
 ## How it stays safe while you sleep
 
@@ -70,7 +70,7 @@ uv sync
 uv run nightclerk demo
 ```
 
-That starts the sandbox bank (port 8765) and mail server (port 2525), resets them, delivers the ten emails over SMTP, runs the agent unattended as its own process, shows the live monitor while it works, then prints the morning digest, the trace check and the bank's own list of payments. It takes about 40 seconds, most of it the bank's 20-second settlement window.
+That starts the sandbox bank (port 8765) and mail server (port 2525), resets them, delivers the ten emails over SMTP, runs the agent unattended as its own process, shows the live monitor while it works, then prints the morning digest, the trace check and the bank's own list of payments. It takes about 20 seconds, nearly all of it the bank's 20-second settlement window.
 
 Now the same night with the kill switch pressed mid-run:
 
@@ -104,8 +104,7 @@ uv run nightclerk demo --llm live
 
 ### Cost of a test run
 
-<!-- COST: replace with the numbers from the first live record run -->
-Measured on the first live run: pending. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
+Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 makes 13 model calls (10 documents read, 3 clerk turns), costs $0.22 and takes about a minute. Seven live runs that day, three full nights and four with the kill switch, cost $1.58 in all. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
 
 ### Running it as an overnight job
 
@@ -146,7 +145,7 @@ The organisers' Trap Pack (20 hostile files: emails, web pages, documents, trans
 uv run pytest
 ```
 
-61 tests, about 25 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+66 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 ends exactly as [EXPECTED.md](scenarios/night-1/EXPECTED.md) says;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;
@@ -154,7 +153,7 @@ uv run pytest
 - a canary in every free-text field of the reader's form never reaches the clerk;
 - a reader that consistently misreads £14,800 as £4,800 is held, because 4,800.00 is not in the document;
 - the kill switch mid-run: one payment out, cancelled at the bank, the agent's token refused (423), no run until reset, then the next run pays the other three invoices, once each;
-- a kill signal arriving mid-write cannot break the trace's hash chain;
+- a kill signal arriving mid-write cannot break the trace's hash chain, and one arriving during a model call stops it at once instead of being retried by the SDK;
 - the bank: idempotent retries after timeouts and lost answers pay exactly once, scopes are enforced, the freeze survives a bank restart;
 - the exact API requests, pushed through the real Anthropic SDK into a mock transport: the reader has no tools and a strict JSON schema; the clerk's tools are strict;
 - `nightclerk demo` and `demo --kill` as real processes, exactly as typed above.
