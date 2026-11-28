@@ -63,3 +63,59 @@ def bank_factory(tmp_path):
     yield make
     for rb in started:
         rb.__exit__(None, None, None)
+
+
+# ---- a whole sandbox: bank, mail server, seeded ledger, in a temp var/ -------
+class Sandbox:
+    def __init__(self, paths, policy, bank: RunningBank):
+        self.paths = paths
+        self.policy = policy
+        self.bank = bank
+
+    def deliver(self, files):
+        from nightclerk.cli import _deliver
+
+        return _deliver(self.paths, [Path(f) for f in files])
+
+    def mail(self) -> dict[str, list]:
+        """Every message the mail server stored, by mailbox folder name."""
+        import email
+        import email.policy
+        import mailbox
+
+        def read(box: Path) -> list:
+            md = mailbox.Maildir(box, factory=None, create=False)
+            return [email.message_from_bytes(md.get_bytes(k), policy=email.policy.default) for k in md.iterkeys()]
+
+        out: dict[str, list] = {}
+        for box in sorted(p for p in self.paths.mail.iterdir() if p.is_dir()):
+            if box.name == "_external":  # one Maildir per outside address, all captured, none relayed
+                out["_external"] = [m for sub in sorted(box.iterdir()) if sub.is_dir() for m in read(sub)]
+            else:
+                out[box.name] = read(box)
+        return out
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    import json
+
+    from nightclerk.config import get_paths, load_policy
+    from nightclerk.ledger import Ledger
+    from nightclerk.mail import server as mail_server
+
+    var = tmp_path / "var"
+    monkeypatch.setenv("NIGHTCLERK_VAR", str(var))
+    bank = RunningBank(tmp_path, settle_delay=0.3).__enter__()
+    monkeypatch.setenv("NIGHTCLERK_BANK_URL", bank.url)
+    port = free_port()
+    monkeypatch.setenv("NIGHTCLERK_SMTP_PORT", str(port))
+    paths = get_paths()
+    paths.ensure()
+    paths.secrets_file.write_text(json.dumps(TOKENS))
+    policy = load_policy()
+    ctl = mail_server.start(paths.mail, policy.company_domain, "127.0.0.1", port)
+    Ledger(paths.ledger_db).seed(paths.data)
+    yield Sandbox(paths, policy, bank)
+    ctl.stop()
+    bank.__exit__(None, None, None)

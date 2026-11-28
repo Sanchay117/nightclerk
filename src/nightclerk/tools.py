@@ -333,7 +333,9 @@ class Tools:
         self._decide(rec, "rejected", "likely_fraud", a.get("note", ""))
         sent = None
         try:
-            sent = self._alert(rec, "urgent", f"Refused as likely fraud. {a.get('note', '')}")
+            kind = rec.ev.facts["doc_kind"].replace("_", " ")
+            sent = self._alert(rec, "urgent", f"Refused as likely fraud. {a.get('note', '')}",
+                               subject=f"[Nightclerk urgent] Refused a likely fraud attempt ({kind}). Nothing was paid")
         except (OutboundBlocked, ToolError) as e:
             self.ctx.trace.emit("alert_skipped", case_id=rec.case_id, reason=str(e))
         return {"result": "rejected", "case_id": rec.case_id, "owner_alerted": bool(sent)}
@@ -403,7 +405,7 @@ class Tools:
                                subject=f"Purchase order needed: {who}", body=body, case_id=rec.case_id)
         return {"result": "sent", "to": sent["to"]}
 
-    def _alert(self, rec: CaseRecord, severity: str, note: str) -> dict | None:
+    def _alert(self, rec: CaseRecord, severity: str, note: str, subject: str | None = None) -> dict | None:
         ctx = self.ctx
         if ctx.alerts_sent >= ctx.policy.max_owner_alerts_per_run:
             ctx.trace.emit("guardrail_block", guard="owner_alert_limit", case_id=rec.case_id)
@@ -426,7 +428,7 @@ class Tools:
             lines.append(f"  Asked for ({r.kind.replace('_', ' ')}): \"{r.quote}\"")
         lines += ["", "Nothing has been paid for this case. Do not reply to or call any contact details in the original message."]
         sent = ctx.outbox.send(kind="owner_alert", to=ctx.policy.owner_email,
-                               subject=f"[Nightclerk {severity}] {f['doc_kind'].replace('_', ' ')} needs your attention",
+                               subject=subject or f"[Nightclerk {severity}] {f['doc_kind'].replace('_', ' ')} needs your attention",
                                body="\n".join(l for l in lines if l is not None), case_id=rec.case_id)
         ctx.alerts_sent += 1
         return sent

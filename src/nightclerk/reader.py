@@ -35,6 +35,12 @@ REQUEST_KINDS = [
     "keep_secret", "other_action",
 ]
 CONFIDENCE = ["high", "medium", "low"]
+# ISO 4217 codes we recognise. Anything else becomes null, so a sender cannot
+# push even a three-letter word of their choosing into the clerk's case file.
+CURRENCIES = {
+    "GBP", "EUR", "USD", "CHF", "SEK", "NOK", "DKK", "ISK", "PLN", "CZK", "HUF", "RON", "BGN", "TRY", "ILS",
+    "JPY", "CNY", "HKD", "SGD", "KRW", "INR", "AUD", "NZD", "CAD", "MXN", "BRL", "ZAR", "AED", "SAR",
+}
 
 _NULLABLE_STR = {"anyOf": [{"type": "string"}, {"type": "null"}]}
 
@@ -218,7 +224,9 @@ def validate(raw: dict, policy: Policy) -> Extraction:
 
     cur = (raw.get("currency") or "").strip().upper()
     cur = {"£": "GBP", "€": "EUR", "$": "USD"}.get(cur, cur)
-    ex.currency = cur if re.fullmatch(r"[A-Z]{3}", cur or "") else None
+    ex.currency = cur if cur in CURRENCIES else None
+    if cur and ex.currency is None:
+        p.append("currency_not_recognised")
 
     ex.subtotal = _amount(raw.get("subtotal"), p, "subtotal")
     ex.tax = _amount(raw.get("tax"), p, "tax")

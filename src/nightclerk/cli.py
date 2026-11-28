@@ -301,8 +301,9 @@ def _deliver(paths: Paths, files: list[Path], to: str | None = None) -> list[str
         if not f.is_file():
             _die(f"not a file: {f}")
         if f.suffix.lower() == ".eml":
-            raw = f.read_bytes()
-            head = raw.split(b"\n\n", 1)[0].split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
+            # SMTP lines end in CRLF; smtplib does not convert bytes, so do it here.
+            raw = f.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            head = raw.split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
             sender = ""
             for line in head.splitlines():
                 if line.lower().startswith("from:"):

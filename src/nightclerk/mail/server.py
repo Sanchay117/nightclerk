@@ -50,8 +50,10 @@ class RoutingHandler:
             ).encode()
             target = mailbox_dir(self.mail_root, rcpt, self.company_domain)
             with self.lock:
-                target.mkdir(parents=True, exist_ok=True)
-                mailbox.Maildir(target, create=True).add(trace_headers + raw)
+                # Maildir(create=True) skips tmp/new/cur when the folder already exists.
+                for sub in ("tmp", "new", "cur"):
+                    (target / sub).mkdir(parents=True, exist_ok=True)
+                mailbox.Maildir(target, create=False).add(trace_headers + raw)
         return "250 Message accepted for delivery"
 
 

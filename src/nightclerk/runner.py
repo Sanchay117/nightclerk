@@ -1,8 +1,9 @@
 """One overnight run, from trigger to digest.
 
-  1. refuse to start if the kill switch is engaged
+  1. refuse to start if the kill switch is engaged or another run holds the lock
   2. reconcile payments left pending by earlier runs
-  3. collect new mail from the AP inbox and new files from the drop folder
+  3. collect new mail from the AP inbox and new files from the drop folder, and
+     put back in the queue any case an earlier run left undecided (killed or crashed)
   4. read each document with the quarantined reader, then check it in code
   5. count fraud signals; past the threshold, pause all payments for the run
   6. the clerk decides every case through guarded tools
@@ -16,6 +17,7 @@ cleanly, with a digest that says what happened and what was left undone.
 
 from __future__ import annotations
 
+import fcntl
 import mailbox
 import os
 import re
@@ -110,15 +112,39 @@ def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tu
     return out
 
 
+def _resume(ledger: Ledger, trace: Trace, run_id: str) -> list[tuple[ParsedDoc, str, Callable[[], None]]]:
+    """Cases an earlier run left undecided go back in the queue, read from our stored copy."""
+    out: list[tuple[ParsedDoc, str, Callable[[], None]]] = []
+    for row in ledger.open_cases():
+        if row["run_id"] == run_id:
+            continue
+        d = ledger.db.execute("SELECT * FROM documents WHERE sha256=?", (row["doc_sha"],)).fetchone()
+        stored = Path(d["stored_path"]) if d else None
+        if stored is None or not stored.exists():
+            ledger.update_case(row["case_id"], status="held", reason_code="document_missing",
+                               clerk_note="An earlier run left this case undecided and its stored document is missing.")
+            trace.emit("decision", case_id=row["case_id"], status="held", reason="document_missing", note="automatic hold")
+            continue
+        if d["source"] == "email":
+            doc = parse_email(stored.read_bytes(), d["filename"])
+        else:
+            doc = parse_file(stored)
+            doc.filename = d["filename"]
+        trace.emit("case_resumed", case_id=row["case_id"], from_run=row["run_id"], sha256=doc.sha256)
+        out.append((doc, str(stored), lambda: None))
+    return out
+
+
 class Runner:
     def __init__(self, paths: Paths, policy: Policy, *, llm_mode: str, cassette: Path | None, live_model: str | None = None,
-                 on_event: Callable[[dict], None] | None = None):
+                 on_event: Callable[[dict], None] | None = None, llm_factory: Callable[..., LLM] | None = None):
         self.paths = paths
         self.policy = policy
         self.llm_mode = llm_mode
         self.cassette = cassette
         self.live_model = live_model
         self.on_event = on_event
+        self.llm_factory = llm_factory or LLM  # tests pass a scripted stand-in
 
     def kill_check(self) -> bool:
         return self.paths.kill_file.exists()
@@ -128,6 +154,19 @@ class Runner:
         paths.ensure()
         if killswitch.engaged(paths):
             raise SystemExit(f"Kill switch is engaged ({killswitch.engaged(paths)}). A person must run `nightclerk kill --reset` first.")
+        lock = (paths.var / "run.lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise SystemExit("Another Nightclerk run is in progress. Only one run at a time touches the books.")
+        try:
+            return self._run(paths, policy)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+
+    def _run(self, paths: Paths, policy: Policy) -> dict:
 
         run_id = new_run_id()
         trace_path = paths.traces / f"{run_id}.jsonl"
@@ -151,7 +190,7 @@ class Runner:
                         allowed=allowed, max_per_run=policy.max_outbound_per_run, trace=trace)
         ctx = RunContext(run_id=run_id, policy=policy, ledger=ledger, bank=bank, outbox=outbox, trace=trace,
                          kill_check=self.kill_check)
-        llm = LLM(mode=self.llm_mode, trace=trace, budget_usd=policy.llm_budget_usd, kill_check=self.kill_check,
+        llm = self.llm_factory(mode=self.llm_mode, trace=trace, budget_usd=policy.llm_budget_usd, kill_check=self.kill_check,
                   cassette=self.cassette, model=self.live_model)
         ledger.start_run(run_id)
         trace.emit("run_start", pid=os.getpid(), llm_mode=self.llm_mode, model=llm.model,
@@ -162,7 +201,9 @@ class Runner:
             self._preflight(ctx)
             self._reconcile(ctx, previous_runs=True)
             docs = _collect(paths, ledger, trace, store)
-            trace.emit("intake", documents=len(docs))
+            resumed = _resume(ledger, trace, run_id)
+            trace.emit("intake", documents=len(docs), resumed_cases=len(resumed))
+            docs += resumed
             if docs:
                 self._read_and_check(ctx, llm, docs)
                 trace.emit("plan", cases=len(ctx.cases), payable=sum(r.ev.payable for r in ctx.cases.values()),
