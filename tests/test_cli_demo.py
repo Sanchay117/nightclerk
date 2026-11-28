@@ -51,6 +51,7 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
         assert "[KILLED] Nightclerk overnight run: 0 paid (£0.00)" in out, out[-3000:]
         assert "Nothing left the account" in out
         assert "kill --reset" in out
+        assert "Kill switch report" in out and "agent_signalled" in out and "bank_frozen" in out
 
         s = _cli(env, "run", "--llm", "replay", "--cassette", str(cassette))
         assert s.returncode != 0 and "Kill switch is engaged" in (s.stdout + s.stderr)

@@ -550,6 +550,7 @@ def cmd_demo(args) -> None:
     trace_path = None
     killed = False
     kill_thread = None
+    kill_report: dict = {}
     bank = _bank("kill", timeout=1.0)
     bank_live: dict = {}
     last_bank = 0.0
@@ -562,7 +563,8 @@ def cmd_demo(args) -> None:
                 if args.kill and not killed and any(e["type"] == "payment_scheduled" for e in events):
                     killed = True
                     kill_thread = threading.Thread(
-                        target=lambda: killswitch.engage(paths, "demo: kill switch pressed mid-run", bank), daemon=True)
+                        target=lambda: kill_report.update(killswitch.engage(paths, "demo: kill switch pressed mid-run", bank)),
+                        daemon=True)
                     kill_thread.start()
                 if time.monotonic() - last_bank > 2:
                     last_bank = time.monotonic()
@@ -602,6 +604,14 @@ def cmd_demo(args) -> None:
             console.print(f"  {p['id']}: {p['amount']} {p['currency']} to {p['creditor_name']} ({p['creditor_iban']}): {p['status']}")
     except Exception as e:
         console.print(f"bank: {e}")
+    if kill_report:
+        console.rule("[bold red]Kill switch report[/]")
+        for st in kill_report["steps"]:
+            console.print("  " + ", ".join(f"{k}={v}" for k, v in st.items()))
+        console.print(f"  cancelled {len(kill_report['cancelled'])} pending payment(s) in {kill_report['elapsed_ms']} ms; "
+                      f"agent exited: {kill_report['agent_exited']}")
+        with (paths.var / "kill-reports.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(kill_report) + "\n")
     if killed:
         console.print("\nThe kill switch is still engaged. Run [cyan]nightclerk kill --reset[/] to allow runs again.")
         raise SystemExit(0 if agent.returncode == 2 else 1)

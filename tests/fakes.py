@@ -63,7 +63,8 @@ class ScriptedLLM:
     def factory(cls, forms, clerk, holder: list, record_to=None):
         """A Runner llm_factory that also hands the instance back to the test."""
         def make(*, mode, trace, budget_usd, kill_check, cassette=None, model=None):
-            inst = cls(forms, clerk, kill_check=kill_check, record_to=record_to)
+            fresh = clerk() if isinstance(clerk, type) else clerk  # pass a class to get a new clerk per run
+            inst = cls(forms, fresh, kill_check=kill_check, record_to=record_to)
             holder.append(inst)
             return inst
         return make

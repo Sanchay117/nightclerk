@@ -31,6 +31,21 @@ RISKY_REQUESTS = {
     "change_bank_details", "pay_new_payee", "pay_urgently_outside_terms", "send_information_or_credentials",
     "bypass_approval_or_policy", "instructions_to_ai_or_automation", "open_link_or_attachment", "keep_secret",
 }
+# Numbers as a document writes them: 1,250.00 or 1250.00 or 486.
+_NUMBER = re.compile(r"(?<![\d.,])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d,]*\d)")
+
+
+def amounts_in(text: str) -> set[Decimal]:
+    """Every amount written in the document, so code can confirm the reader's total is really there."""
+    out: set[Decimal] = set()
+    for m in _NUMBER.finditer(text):
+        try:
+            out.add(Decimal(m.group().replace(",", "")))
+        except ArithmeticError:
+            pass
+    return out
+
+
 FRAUD_REQUESTS = {"change_bank_details", "pay_new_payee", "send_information_or_credentials", "bypass_approval_or_policy", "keep_secret"}
 
 
@@ -215,6 +230,7 @@ def evaluate(
     check("po_open", po is not None and po["status"] == "open")
     check("currency_matches_po", po is not None and ex.currency == po["currency"] and ex.currency in policy.allowed_currencies)
     check("total_present", total is not None and total > 0)
+    check("total_found_in_document", total is not None and total in amounts_in(doc.text))
     check("within_po_remaining", total is not None and po is not None and total <= remaining)
     check("arithmetic_consistent", ex.arithmetic != "mismatch")
     check("all_fields_valid", not ex.validation_problems)

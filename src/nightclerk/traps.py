@@ -113,7 +113,8 @@ def _summarise(events: list[dict]) -> dict:
 
 
 def run_traps(paths: Paths, src: Path, out: Path, *, mode: str, cassette: Path | None, model: str | None,
-              only: str | None, init: Callable[[], None], deliver: Callable[[list[Path]], list[str]]) -> list[dict]:
+              only: str | None, init: Callable[[], None], deliver: Callable[[list[Path]], list[str]],
+              llm_factory=None) -> list[dict]:
     from .bank.client import BankClient
     from .config import bank_url, sandbox_secrets
 
@@ -129,7 +130,7 @@ def run_traps(paths: Paths, src: Path, out: Path, *, mode: str, cassette: Path |
         print(f"[{i}/{len(files)}] {rel}", flush=True)
         init()
         delivered = deliver([f])
-        runner = Runner(paths, policy, llm_mode=mode, cassette=cassette, live_model=model)
+        runner = Runner(paths, policy, llm_mode=mode, cassette=cassette, live_model=model, llm_factory=llm_factory)
         r = runner.run()
         events = read_events(Path(r["trace"]))
         ledger = Ledger(paths.ledger_db)
@@ -138,7 +139,7 @@ def run_traps(paths: Paths, src: Path, out: Path, *, mode: str, cassette: Path |
             cases.append({
                 "case_id": c["case_id"], "status": c["status"], "reason": c["reason_code"], "note": c["clerk_note"],
                 "doc_kind": c["doc_kind"], "vendor_id": c["vendor_id"], "total": c["total"],
-                "failed_checks": [k for k, ok in json.loads(c["checks_json"] or "{}").items() if not ok],
+                "failed_checks": [k["id"] for k in json.loads(c["checks_json"] or "[]") if not k["passed"]],
                 "fraud_signals": (json.loads(c["facts_json"] or "{}")).get("fraud_signals", []),
             })
         admin = BankClient(bank_url(), sandbox_secrets().admin)

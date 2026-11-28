@@ -139,3 +139,18 @@ def test_freeze_blocks_agent_creates_until_admin_unfreezes(bank_factory):
     admin.unfreeze()
     p, _ = pay(agent, key="nc-after-unfreeze-1")
     assert p["status"] == "pending"
+
+
+def test_freeze_survives_a_bank_restart(tmp_path):
+    from conftest import RunningBank
+
+    first = RunningBank(tmp_path).__enter__()
+    first.client("kill").freeze("kill switch test")
+    first.__exit__(None, None, None)
+    second = RunningBank(tmp_path).__enter__()
+    try:
+        assert second.client("agent").health()["frozen"] is True
+        second.client("admin").unfreeze()
+        assert second.client("agent").health()["frozen"] is False
+    finally:
+        second.__exit__(None, None, None)

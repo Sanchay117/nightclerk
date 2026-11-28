@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS payments (
     cancel_reason TEXT,
     failure_reason TEXT
 );
+CREATE TABLE IF NOT EXISTS bank_state (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 CREATE TABLE IF NOT EXISTS bank_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
@@ -116,7 +120,9 @@ class Bank:
         self.db.executescript(SCHEMA)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self.frozen_reason: str | None = None
+        # The freeze is stored, so restarting the bank does not lift it.
+        row = self.db.execute("SELECT value FROM bank_state WHERE key='frozen_reason'").fetchone()
+        self.frozen_reason: str | None = row["value"] if row else None
 
     # ---- bookkeeping -------------------------------------------------
     def log(self, actor: str, action: str, detail: str) -> None:
@@ -370,6 +376,7 @@ def create_app(
     def freeze(body: CancelIn, ident: dict = Depends(need("payments:cancel"))) -> dict:
         with bank.lock:
             bank.frozen_reason = body.reason
+            bank.db.execute("INSERT OR REPLACE INTO bank_state (key, value) VALUES ('frozen_reason', ?)", (body.reason,))
             bank.log(ident["actor"], "freeze", body.reason)
         return {"frozen": True, "reason": body.reason}
 
@@ -377,6 +384,7 @@ def create_app(
     def unfreeze(_: dict = Depends(need("admin"))) -> dict:
         with bank.lock:
             bank.frozen_reason = None
+            bank.db.execute("DELETE FROM bank_state WHERE key='frozen_reason'")
             bank.log("admin", "unfreeze", "")
         return {"frozen": False}
 

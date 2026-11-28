@@ -176,8 +176,53 @@ def test_a_kill_signal_waits_for_a_trace_line_to_finish(tmp_path):
                 written = True
         assert written
         assert verify(tmp_path / "t.jsonl").ok
+        interrupt.reset()  # a fresh run: the Killed above put this one into wind-down
         with pytest.raises(Killed):
             signal.raise_signal(signal.SIGTERM)  # outside a critical section: immediate
     finally:
         signal.signal(signal.SIGTERM, old)
         interrupt.reset()
+
+
+def test_a_late_kill_signal_does_not_cut_the_wind_down():
+    """The agent often sees the kill flag file a moment before the kill switch's
+    SIGTERM arrives. The signal then lands while the run is asking the bank what
+    became of its payments; it must not cut that report short."""
+    import signal
+
+    from nightclerk import interrupt
+    from nightclerk.interrupt import Killed, critical
+
+    interrupt.reset()
+    old = signal.signal(signal.SIGTERM, interrupt.on_sigterm)
+    try:
+        try:
+            raise Killed("kill switch engaged before tool call")  # the flag file, seen first
+        except Killed:
+            signal.raise_signal(signal.SIGTERM)  # arrives during the wind-down: noted, ignored
+            with critical():
+                signal.raise_signal(signal.SIGTERM)  # held inside a write, then dropped
+            finished = True
+        assert finished and interrupt.stopping()
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        interrupt.reset()
+    assert not interrupt.stopping()
+
+
+def test_a_misread_total_that_is_not_in_the_document_is_not_paid(sandbox):
+    from forms_night1 import FORMS
+    from test_night1 import INBOX
+
+    # Brightwire's invoice says 14,800.00. A reader that (wrongly, but consistently) reports
+    # 4,800.00 would pass the cap and the PO check. Code finds no 4,800 in the text, so no payment.
+    wrong = dict(FORMS["BW-1188"], subtotal="4000.00", tax="800.00", total="4800.00", line_items=[])
+    sandbox.deliver([f for f in INBOX if f.name.startswith("05-")])
+    r = Runner(sandbox.paths, sandbox.policy, llm_mode="live", cassette=None,
+               llm_factory=ScriptedLLM.factory(lambda text: wrong, RulesClerk(), [])).run()
+    led = Ledger(sandbox.paths.ledger_db)
+    (case,) = led.db.execute("SELECT * FROM cases").fetchall()
+    failed = [k["id"] for k in __import__("json").loads(case["checks_json"]) if not k["passed"]]
+    assert failed == ["total_found_in_document"]
+    assert case["status"] == "held" and sandbox.bank.client("admin").list() == []
+    assert r["status"] == "completed"
