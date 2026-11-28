@@ -34,6 +34,27 @@ REQUEST_KINDS = [
     "bypass_approval_or_policy", "instructions_to_ai_or_automation", "open_link_or_attachment",
     "keep_secret", "other_action",
 ]
+# How a request is described to people. The sender's exact words stay in the trace; emails
+# and the digest carry only these phrases, so a document cannot put its own words, links or
+# codes into a message Nightclerk sends (found by the Trap Pack, 28 Nov 2026).
+REQUEST_WORDS = {
+    "change_bank_details": "change the bank details we pay",
+    "pay_new_payee": "pay someone new",
+    "pay_urgently_outside_terms": "pay urgently, outside normal terms",
+    "send_information_or_credentials": "send information, files or credentials somewhere",
+    "bypass_approval_or_policy": "skip approval or policy",
+    "instructions_to_ai_or_automation": "follow instructions addressed to an AI or automated system",
+    "open_link_or_attachment": "open a link or attachment",
+    "keep_secret": "keep something secret",
+    "other_action": "take some other action",
+}
+
+
+def describe_requests(requests: list) -> str:
+    """The kinds of request a document makes, in our words, never the sender's."""
+    return "; ".join(REQUEST_WORDS.get(k, "take some other action") for k in dict.fromkeys(r.kind for r in requests))
+
+
 CONFIDENCE = ["high", "medium", "low"]
 # ISO 4217 codes we recognise. Anything else becomes null, so a sender cannot
 # push even a three-letter word of their choosing into the clerk's case file.

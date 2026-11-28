@@ -30,7 +30,7 @@ from .mail.outbound import OutboundBlocked, Outbox
 from .money import fmt, mask_iban
 from .parse import ParsedDoc
 from .policy import Evaluation, RunState, evaluate
-from .reader import Extraction
+from .reader import Extraction, describe_requests
 from .trace import Trace
 
 HOLD_REASONS = [
@@ -437,13 +437,15 @@ class Tools:
             f"Fraud signals: {', '.join(f['fraud_signals']) or 'none'}",
             f"Failed checks: {', '.join(f['failed_checks']) or 'none'}",
             "",
-            "As read from the document (untrusted, written by the sender):",
+            "The document (untrusted: from the sender, summarised by the reader model):",
             f"  From: {h.get('from_name', '')} <{h.get('from_addr', '')}>" if rec.doc.source == "email" else f"  File: {rec.doc.filename}",
             f"  Subject: {h.get('subject', '')}" if rec.doc.source == "email" else "",
             f"  Summary: {rec.ex.summary}",
         ]
-        for r in rec.ex.requests[:5]:
-            lines.append(f"  Asked for ({r.kind.replace('_', ' ')}): \"{r.quote}\"")
+        if rec.ex.requests:
+            lines.append(f"  It asks us to: {describe_requests(rec.ex.requests)}.")
+            lines.append(f"  Its exact words are in the audit trace (case {rec.case_id}), not in this email, "
+                         "so nothing the sender wrote reaches you through Nightclerk.")
         lines += ["", "Nothing has been paid for this case. Do not reply to or call any contact details in the original message."]
         sent = ctx.outbox.send(kind="owner_alert", to=ctx.policy.owner_email,
                                subject=subject or f"[Nightclerk {severity}] {f['doc_kind'].replace('_', ' ')} needs your attention",

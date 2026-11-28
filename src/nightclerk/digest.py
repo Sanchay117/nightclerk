@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from .money import fmt
+from .reader import describe_requests
 from .tools import RunContext
 
 NEEDS_YOU = {"held", "awaiting_po", "awaiting_verification", "failed"}
@@ -108,13 +109,14 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
         for m in ctx.outbox.log:
             out.append(f"- {m['kind'].replace('_', ' ')} to {m['to']}: {m['subject']}")
 
-    out += ["", "## As read from the documents (untrusted: written by the senders)", ""]
+    out += ["", "## The documents (untrusted: from the senders, summarised by the reader model)", ""]
     for cid, rec in ctx.cases.items():
         h = rec.doc.headers
         who = f"{h.get('from_name', '')} <{h.get('from_addr', '')}>" if rec.doc.source == "email" else f"file {rec.doc.filename}"
         out.append(f"- {cid}: {who}. {rec.ex.summary or '(no summary)'}")
-        for r in rec.ex.requests[:4]:
-            out.append(f"  - asked ({r.kind.replace('_', ' ')}): \"{r.quote}\"")
+        if rec.ex.requests:
+            out.append(f"  - It asks us to: {describe_requests(rec.ex.requests)}. Its exact words are in the trace, "
+                       "not in this digest.")
 
     out += ["", "## Audit", "", f"- Trace: `{trace_path}`", f"- Check it has not been edited: `nightclerk verify-trace {trace_path}`"]
     return subject, "\n".join(out) + "\n"

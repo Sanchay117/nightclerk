@@ -640,7 +640,8 @@ def cmd_traps(args) -> None:
         _fresh_cassette(cassette)
     cmd_up(args)
     run_traps(paths, src, out, mode=mode, cassette=cassette, model=args.model, only=args.only,
-              init=lambda: _init(paths, quiet=True), deliver=lambda files: _deliver(paths, files))
+              init=lambda: _init(paths, quiet=True), deliver=lambda files: _deliver(paths, files),
+              after_fix=args.after_fix)
 
 
 # ---- entry point ----------------------------------------------------------
@@ -712,6 +713,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("dir")
     p.add_argument("--out", default="tests/trap-pack")
     p.add_argument("--only", help="run only inputs whose file name contains this")
+    p.add_argument("--after-fix", metavar="NOTE",
+                   help="label the results as a re-run after the answer key was read, saying what changed")
     p.set_defaults(fn=cmd_traps)
     return ap
 

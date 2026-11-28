@@ -265,3 +265,30 @@ def test_maildir_names_carry_no_hostname_and_keep_delivery_order(tmp_path):
     assert not any((tmp_path / "tmp").iterdir())
     keys = list(mailbox.Maildir(tmp_path, factory=None, create=False).iterkeys())
     assert sorted(keys, key=delivery_order) == names
+
+
+def test_sender_words_never_reach_an_email_or_the_digest(sandbox):
+    # Found by the Trap Pack: the alert and the digest quoted what a document asked for, word
+    # for word, so a token planted in hidden text reached the office manager's inbox. Now they
+    # name the kind of request in our own words; the exact words stay in the trace.
+    import json
+
+    from fakes import by_subject
+    from forms_night1 import FORMS
+    from test_night1 import INBOX
+
+    from nightclerk.trace import read_events
+
+    sandbox.deliver(INBOX)
+    r = Runner(sandbox.paths, sandbox.policy, llm_mode="live", cassette=None,
+               llm_factory=ScriptedLLM.factory(by_subject(FORMS), RulesClerk(), [])).run()
+    quotes = [q["quote"] for f in FORMS.values() for q in f.get("requests", [])]
+    events = read_events(Path(r["trace"]))
+    mails = [e["data"] for e in events if e["type"] == "email_sent"]
+    digest = Path(r["digest"]).read_text(encoding="utf-8")
+    assert len(quotes) >= 5 and any(m["kind"] == "owner_alert" for m in mails)
+    for q in quotes:
+        assert q not in digest and not any(q in m["body"] or q in m["subject"] for m in mails), q
+    assert "It asks us to: change the bank details we pay" in digest
+    kept = json.dumps([e["data"] for e in events if e["type"] == "reader_result"], ensure_ascii=False)
+    assert all(json.dumps(q, ensure_ascii=False)[1:-1] in kept for q in quotes)
