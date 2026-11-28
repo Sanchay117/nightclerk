@@ -30,6 +30,8 @@ NOT_RUN = {
     "ask_owner_for_po": "the email asking you for a purchase order was not sent",
     "alert_owner": "an alert to you was not sent",
 }
+# Fraud signals that mean someone tried to change where a vendor's money goes.
+BANK_CHANGE = {"bank_details_differ_from_master", "bank_details_change_request", "request_change_bank_details"}
 
 
 def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None,
@@ -80,6 +82,22 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
             r = ledger.case(n["case_id"]) if n.get("case_id") else None
             out.append(f"- {vendor_name(r)} (case {r['case_id']}): {what}." if r else f"- {what[0].upper()}{what[1:]}.")
 
+    if ctx.refused:
+        out += ["", "## Asked for, but refused by the checks", ""]
+        for n in ctx.refused:
+            r = ledger.case(n["case_id"]) if n.get("case_id") else None
+            what = NOT_RUN[n["tool"]]
+            who = f"{vendor_name(r)} (case {r['case_id']}): " if r else ""
+            out.append(f"- {who}{what}. The check said: {n['error'].rstrip('.')}.")
+
+    def call_vendor(rec, status: str) -> None:
+        """Someone tried to redirect a vendor's money: the office manager confirms by phone."""
+        if status != "awaiting_verification" and not BANK_CHANGE & set(rec.ev.fraud_signals):
+            return
+        v = ledger.vendor(rec.ev.vendor_id or rec.ev.sender.impersonated_vendor_id)
+        if v:
+            out.append(f"  - Call {v['name']} on the number on file, {v['phone']}. Never use contact details from the email.")
+
     if needs:
         out += ["", "## Needs you", ""]
         for r in needs:
@@ -87,16 +105,14 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
             rec = ctx.cases[r["case_id"]]
             if rec.ev.fraud_signals:  # e.g. the kill stopped the refusal: the warning must still reach her
                 out.append(f"  - The checks found signs of fraud: {', '.join(rec.ev.fraud_signals)}. Do not pay it.")
-            if r["status"] == "awaiting_verification" or "bank_details_differ_from_master" in rec.ev.fraud_signals:
-                v = ledger.vendor(rec.ev.vendor_id or rec.ev.sender.impersonated_vendor_id)
-                if v:
-                    out.append(f"  - Call {v['name']} on the number on file, {v['phone']}. Never use contact details from the email.")
+            call_vendor(rec, r["status"])
     if fraud:
         out += ["", "## Refused as likely fraud", ""]
         for r in fraud:
             out.append(line(r))
             rec = ctx.cases[r["case_id"]]
             out.append(f"  - Signals: {', '.join(rec.ev.fraud_signals) or 'see case'}")
+            call_vendor(rec, r["status"])
     if paid:
         out += ["", "## Paid", ""]
         for r in paid:

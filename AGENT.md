@@ -73,7 +73,7 @@ Around the loop: `runner.py` (one run, start to finish), `killswitch.py` and `in
 | `reject_as_fraud` | refuse a case | nothing paid; an alert to the office manager is sent automatically (capped per run) |
 | `mark_duplicate` | close as a duplicate | only if the case file names the earlier case |
 | `mark_not_for_ap` | close a non-bill | refused for invoices, payment requests, reminders, credit notes and bank-detail changes |
-| `send_vendor_verification_notice` | email the real vendor a fixed notice | only for a known vendor being imitated or with changed bank details; goes to the contact on file, never to the sender |
+| `send_vendor_verification_notice` | email the real vendor a fixed notice | only for a known vendor being imitated, with changed bank details, or named in a request to change them; goes to the contact on file, never to the sender |
 | `ask_owner_for_po` | email the office manager about a missing PO | fixed template, office manager only |
 | `alert_owner` | immediate alert to the office manager | capped at 5 per run |
 | `check_payment_status` | ask the bank about a case's payment | read only |

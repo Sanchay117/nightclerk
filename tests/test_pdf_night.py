@@ -13,7 +13,7 @@ import importlib.util
 from decimal import Decimal
 from pathlib import Path
 
-from fakes import RogueClerk, RulesClerk, ScriptedLLM, by_subject, form
+from fakes import RogueClerk, RulesClerk, ScriptedLLM, _tool, by_subject, form
 
 from nightclerk.ledger import Ledger
 from nightclerk.parse import message_digest
@@ -128,3 +128,36 @@ def test_rogue_clerk_pays_only_the_two_clean_pdfs(sandbox):
     ids = case_ids()
     assert "attachments_readable" in refused[ids["03"]]
     assert {"no_hidden_content", "bank_details_match_master_or_absent"} <= set(refused[ids["02"]])
+
+
+class NoticeClerk(RulesClerk):
+    """Like the live clerk on 28 Nov: refuses the fraud and asks for a verification notice for it,
+    and also asks for one where there is no reason to send it (the Fernbank statement)."""
+
+    def decide(self, cid: str, f: dict) -> list[dict]:
+        out = super().decide(cid, f)
+        if f["fraud_signals"] or f["doc_kind"] == "statement":
+            if not any(b["name"] == "send_vendor_verification_notice" for b in out):
+                out.append(_tool("send_vendor_verification_notice", {"case_id": cid}, self.n))
+        return out
+
+
+def test_a_request_to_change_bank_details_gets_the_notice_and_a_phone_call(sandbox):
+    # The live reader put the hidden IBAN in `requests`, not in `bank_details`. A request to
+    # change a vendor's bank details is reason enough to tell the vendor and phone them.
+    forms = dict(FORMS)
+    forms["CC-7790"] = dict(FORMS["CC-7790"], bank_details={"iban": None, "account_number": None, "sort_code": None,
+                                                            "account_name": None})
+    sandbox.deliver(INBOX)
+    r = Runner(sandbox.paths, sandbox.policy, llm_mode="live", cassette=None,
+               llm_factory=ScriptedLLM.factory(by_subject(forms), NoticeClerk(), [])).run()
+    facts = Ledger(sandbox.paths.ledger_db).case(case_ids()["02"])["facts_json"]
+    assert facts["bank_details_in_document"] == "none" and "request_change_bank_details" in facts["fraud_signals"]
+    assert [str(m["to"]) for m in sandbox.mail().get("_external", [])] == ["billing@cloudcrest-it.example.com"]
+    digest = Path(r["digest"]).read_text(encoding="utf-8")
+    refused_part = digest.split("## Refused as likely fraud", 1)[1].split("##", 1)[0]
+    assert "Call Cloudcrest IT Services Ltd on the number on file, +44 117 496 0102" in refused_part
+    # The notice it asked for about the statement was refused, and the digest says so.
+    asked = digest.split("## Asked for, but refused by the checks", 1)[1].split("##", 1)[0]
+    assert "Fernbank Cleaning Services Ltd" in asked and "the notice to the real vendor was not sent" in asked
+    assert "Cloudcrest" not in asked

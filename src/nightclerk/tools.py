@@ -39,6 +39,7 @@ HOLD_REASONS = [
     "payments_paused", "bank_unavailable", "other",
 ]
 ALERT_SEVERITY = ["info", "warning", "urgent"]
+MESSAGE_TOOLS = {"send_vendor_verification_notice", "ask_owner_for_po", "alert_owner"}
 
 
 class ToolError(Exception):
@@ -71,6 +72,7 @@ class RunContext:
     finished: bool = False
     finish_summary: str = ""
     not_run: list[dict] = field(default_factory=list)  # tool calls the kill switch stopped before they started
+    refused: list[dict] = field(default_factory=list)  # emails the clerk asked for that the checks refused
 
 
 def _s(schema_props: dict, required: list[str]) -> dict:
@@ -197,6 +199,8 @@ class Tools:
             is_error = False
         except (ToolError, OutboundBlocked) as e:
             result, is_error = {"error": str(e)}, True
+            if name in MESSAGE_TOOLS:  # the clerk's note may already say it was sent; the digest must not
+                self.ctx.refused.append({"tool": name, "case_id": args.get("case_id"), "error": str(e)})
         except Killed as e:
             # The call started; whatever it finished is already in the trace above.
             self.ctx.trace.emit("tool_interrupted", tool=name, tool_use_id=tool_use_id, reason=str(e))
@@ -386,9 +390,11 @@ class Tools:
         rec = self._case(a["case_id"])
         f = rec.ev.facts
         relevant = f["bank_details_in_document"] in ("differ_from_master", "invalid_checksum") \
-            or f["doc_kind"] == "bank_details_change" or f["sender"]["status"] == "lookalike_of_vendor"
+            or f["doc_kind"] == "bank_details_change" or "change_bank_details" in f["requests_found"] \
+            or f["sender"]["status"] == "lookalike_of_vendor"
         if not relevant:
-            raise ToolError("verification notices are only for bank-detail changes or look-alike senders tied to a known vendor")
+            raise ToolError("verification notices are only for bank-detail changes or requests to change them, "
+                            "or look-alike senders tied to a known vendor")
         vendor = self._vendor_for(rec)
         if vendor is None:
             raise ToolError("cannot tell which of our vendors this concerns, so there is no contact on file to notify")
