@@ -35,7 +35,7 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("NIGHTCLERK_") and k != "ANTHROPIC_API_KEY"}
     env.update(NIGHTCLERK_VAR=str(tmp_path / "demo-var"), NIGHTCLERK_BANK_URL=f"http://127.0.0.1:{free_port()}",
-               NIGHTCLERK_SMTP_PORT=str(free_port()), NIGHTCLERK_SETTLE_SECONDS="1", ANTHROPIC_API_KEY="")
+               NIGHTCLERK_SMTP_PORT=str(free_port()), NIGHTCLERK_SETTLE_SECONDS="3", ANTHROPIC_API_KEY="")
     try:
         r = _cli(env, "demo", "--llm", "replay", "--cassette", str(cassette))
         out = r.stdout + r.stderr
@@ -47,6 +47,9 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
         out = k.stdout + k.stderr
         assert k.returncode == 0, out[-3000:]
         assert "[KILLED]" in out and "cancelled" in out, out[-3000:]
+        # The kill switch cancelled every payment still settling; the digest must say so, not claim them as paid.
+        assert "[KILLED] Nightclerk overnight run: 0 paid (£0.00)" in out, out[-3000:]
+        assert "Nothing left the account" in out
         assert "kill --reset" in out
 
         s = _cli(env, "run", "--llm", "replay", "--cassette", str(cassette))

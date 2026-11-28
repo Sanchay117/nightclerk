@@ -74,6 +74,7 @@ class LLM:
         self.kill_check = kill_check
         self.model = model or os.environ.get("NIGHTCLERK_MODEL") or DEFAULT_MODEL
         self.spent = Decimal("0")
+        self.recorded_cost = Decimal("0")
         self.calls = 0
         self.cassette = cassette
         self._ordinals: dict[str, int] = defaultdict(int)
@@ -132,8 +133,8 @@ class LLM:
         if self.mode != "replay":
             self.spent += cost
         else:
-            # Replays are free, but the trace still shows what the call cost when recorded.
-            pass
+            # Replays are free; the trace and digest still show what the recording cost.
+            self.recorded_cost += cost
         self.calls += 1
         self.trace.emit(
             "model_call",

@@ -18,28 +18,35 @@ LABEL = {
     "duplicate": "Closed: duplicate",
     "not_for_ap": "Closed: no action needed",
     "failed": "Payment failed",
-    "new": "Not processed",
+    "new": "Not decided yet (goes back in the queue next run)",
 }
 
 
-def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None) -> tuple[str, str]:
+def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None,
+          recorded_cost: Decimal | None = None) -> tuple[str, str]:
     ledger = ctx.ledger
     rows = [ledger.case(cid) for cid in ctx.cases]
     rows = [r for r in rows if r]
     paid = [r for r in rows if r["status"] in ("paid", "scheduled")]
-    paid_total = sum((Decimal(r["total"]) for r in paid if r["total"]), Decimal("0"))
+    settled = [r for r in rows if r["status"] == "paid"]
+    settling = [r for r in rows if r["status"] == "scheduled"]
+    settled_total = sum((Decimal(r["total"]) for r in settled if r["total"]), Decimal("0"))
     needs = [r for r in rows if r["status"] in NEEDS_YOU or r["status"] == "new"]
     fraud = [r for r in rows if r["status"] == "rejected"]
 
     subject = (
-        f"Nightclerk overnight run: {len(paid)} paid ({fmt(paid_total)}), "
-        f"{len(needs)} need you, {len(fraud)} refused as fraud"
+        f"Nightclerk overnight run: {len(settled)} paid ({fmt(settled_total)}), "
+        + (f"{len(settling)} still settling, " if settling else "")
+        + f"{len(needs)} need you, {len(fraud)} refused as fraud"
     )
     if status != "completed":
         subject = f"[{status.upper()}] " + subject
 
     out: list[str] = [f"# {subject}", ""]
-    out.append(f"Run `{ctx.run_id}` ended with status **{status}**. Model cost ${cost:.2f}.")
+    cost_note = f"Model cost ${cost:.2f}."
+    if recorded_cost is not None:
+        cost_note = f"Model cost $0.00: replayed from a recording of a live run that cost ${recorded_cost:.2f}."
+    out.append(f"Run `{ctx.run_id}` ended with status **{status}**. {cost_note}")
     if summary:
         out += ["", f"Nightclerk's summary: {summary}"]
     if extra:

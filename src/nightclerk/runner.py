@@ -219,8 +219,15 @@ class Runner:
         except Killed as e:
             status = "killed"
             trace.emit("killed", reason=str(e), kill_file=killswitch.engaged(paths))
-            extra.append("The kill switch stopped this run. Pending payments were cancelled by the kill switch. "
-                         "Cases without a decision were left for the next run.")
+            # The kill switch is cancelling pending payments right now. Wait for
+            # its sweep and report what the bank says, not what we asked for.
+            try:
+                self._reconcile(ctx, previous_runs=False, wait_seconds=8, respect_kill=False)
+            except Exception as rec_err:  # the digest still goes out
+                trace.emit("reconcile_error", error=str(rec_err))
+            extra.append("The kill switch stopped this run. It cancelled every payment still in the bank's settlement "
+                         "window; the sections below show what the bank reports. Cases without a decision go back "
+                         "in the queue for the next run, which only starts after a person runs `nightclerk kill --reset`.")
         except _PreflightFailed as e:
             status = "stopped_preflight"
             extra.append(str(e))
@@ -228,6 +235,7 @@ class Runner:
             signal.signal(signal.SIGTERM, old)
         summary = ctx.finish_summary
         subject, body = digest_mod.build(ctx, status=status, summary=summary, cost=llm.spent,
+                                         recorded_cost=llm.recorded_cost if self.llm_mode == "replay" else None,
                                          trace_path=str(trace_path.relative_to(paths.root)) if trace_path.is_relative_to(paths.root) else str(trace_path),
                                          extra=extra)
         digest_path = paths.digests / f"{run_id}.md"
@@ -327,7 +335,8 @@ class Runner:
                                        decided_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 ctx.trace.emit("decision", case_id=cid, status="held", reason="clerk_did_not_decide", note="automatic hold")
 
-    def _reconcile(self, ctx: RunContext, previous_runs: bool) -> None:
+    def _reconcile(self, ctx: RunContext, previous_runs: bool, wait_seconds: float | None = None,
+                   respect_kill: bool = True) -> None:
         """Confirm payments at the bank. For this run's payments, wait for settlement."""
         ledger, bank = ctx.ledger, ctx.bank
         if previous_runs:
@@ -335,13 +344,13 @@ class Runner:
             deadline = time.monotonic()
         else:
             targets = [p for p in ledger.payments() if p["run_id"] == ctx.run_id]
-            deadline = time.monotonic() + self.policy.reconcile_wait_seconds
+            deadline = time.monotonic() + (self.policy.reconcile_wait_seconds if wait_seconds is None else wait_seconds)
         if not targets:
             return
         ctx.trace.emit("reconcile_start", payments=len(targets), scope="earlier runs" if previous_runs else "this run")
         final: dict[str, str] = {}
         while True:
-            if self.kill_check():
+            if respect_kill and self.kill_check():
                 raise Killed("kill switch engaged during reconciliation")
             pending = 0
             for p in targets:
