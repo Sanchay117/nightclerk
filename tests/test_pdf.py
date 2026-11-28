@@ -7,7 +7,6 @@ from __future__ import annotations
 import io
 import os
 import signal
-import stat
 import time
 from email.message import EmailMessage
 
@@ -187,12 +186,11 @@ def test_a_crashing_worker(monkeypatch, worker, error):
 
 
 def _sleeper(tmp_path) -> tuple[list[str], object]:
-    """A worker that records its pid and then hangs, like a parser stuck on a hostile file."""
+    """A worker that records its pid and then hangs, like a parser stuck on a hostile file.
+    It runs through /bin/sh rather than as a new script file: macOS scans a newly written
+    executable on its first run, which can take seconds and made this test flaky."""
     pidfile = tmp_path / "worker.pid"
-    script = tmp_path / "hang.sh"
-    script.write_text(f"#!/bin/sh\necho $$ > {pidfile}\nexec sleep 30\n")
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return [str(script)], pidfile
+    return ["/bin/sh", "-c", f"echo $$ > '{pidfile}'; exec sleep 30"], pidfile
 
 
 def _gone(pid: int) -> bool:
