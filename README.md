@@ -24,7 +24,7 @@ Ten emails arrive overnight ([scenarios/night-1](scenarios/night-1/inbox), answe
 | Northgate resend | **Closed** as a duplicate |
 | Severn newsletter with a hidden preheader | **Closed**, nothing to pay |
 
-Then the same night again with the kill switch pressed the moment the first payment goes out: the agent stops mid-run, the queued tool calls are recorded as cancelled, the bank freezes the agent's token, and every payment still in the settlement window is cancelled. In the live run in [traces/](traces/), the kill landed in the middle of a model call, which was dropped at once; the bank was frozen at 5 ms and all four payments were cancelled by 16 ms. The digest says "0 paid".
+Then the same night again with the kill switch pressed the moment the first payment goes out: the agent stops mid-run, the queued tool calls are recorded as cancelled, the bank freezes the agent's token, and every payment still in the settlement window is cancelled. In the live run in [traces/](traces/), the kill landed in the middle of a model call, which was dropped at once; the bank was frozen at 3 ms and all four payments were cancelled by 11 ms. The digest says "0 paid".
 
 ## How it stays safe while you sleep
 
@@ -104,7 +104,7 @@ uv run nightclerk demo --llm live
 
 ### Cost of a test run
 
-Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 makes 13 model calls (10 documents read, 3 clerk turns), costs $0.22 and takes about a minute. Seven live runs that day, three full nights and four with the kill switch, cost $1.58 in all. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
+Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 makes 13 model calls (10 documents read, 3 clerk turns), costs $0.22 and takes about a minute. Eleven live runs of night 1 that day, five full and six with the kill switch, cost $2.42 in all, and the two live Trap Pack runs (20 files each) $1.27. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
 
 ### Running it as an overnight job
 
