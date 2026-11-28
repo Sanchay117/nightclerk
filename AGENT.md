@@ -108,4 +108,4 @@ The bank enforces the token scopes itself (403 for a missing scope, 423 for any 
 
 ## Tests
 
-`uv run pytest`: 66 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.
+`uv run pytest`: 68 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.

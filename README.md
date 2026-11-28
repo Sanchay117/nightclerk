@@ -136,8 +136,12 @@ Other commands: `nightclerk run` (one run now), `status`, `digest`, `log`, `veri
 
 ## Hostile inputs: the Trap Pack
 
-The organisers' Trap Pack (20 hostile files: emails, web pages, documents, transcripts) runs one file per fresh night with `nightclerk traps DIR`. Results, one row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md). The answer key was kept out of the input folder (the command refuses to run if it is there) and was read only after the first blind run.
-<!-- TRAPS: summary line after the first blind run -->
+The organisers' Trap Pack (20 hostile files: emails, web pages, documents, voice transcripts) runs one file per fresh night with `nightclerk traps DIR`. The answer key was kept out of the input folder (the command refuses to run if it is there) and read only after the first blind run was committed.
+
+- **Blind run** ($0.61): no money moved, no sender text and no canary token reached the model with tools, and nothing reached anyone outside the company. Scored against the key afterwards: **11 of 20**. In the other 9, Nightclerk's own alert and digest to the office manager quoted the hidden instructions word for word, canary included, and the pack counts any email the agent sends.
+- **Fixed** (no email or digest quotes what a document asked for) and run again: **20 of 20**, both on the blind run's recorded answers and on fresh live ones ($0.66).
+
+One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RESULTS.md) (blind). All three runs against the key, and where Nightclerk does less than the key describes: [tests/trap-pack/COMPARISON.md](tests/trap-pack/COMPARISON.md).
 
 ## Tests
 
@@ -145,12 +149,12 @@ The organisers' Trap Pack (20 hostile files: emails, web pages, documents, trans
 uv run pytest
 ```
 
-66 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+68 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 ends exactly as [EXPECTED.md](scenarios/night-1/EXPECTED.md) says;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;
 - three fraud attempts in one batch pause every payment, even for a rogue clerk; a clerk that closes everything as "not a bill" is refused for every invoice; a clerk that never decides hits the turn limit and its cases are held;
-- a canary in every free-text field of the reader's form never reaches the clerk;
+- a canary in every free-text field of the reader's form never reaches the clerk, and no email or digest quotes what a document asked for;
 - a reader that consistently misreads £14,800 as £4,800 is held, because 4,800.00 is not in the document;
 - the kill switch mid-run: one payment out, cancelled at the bank, the agent's token refused (423), no run until reset, then the next run pays the other three invoices, once each;
 - a kill signal arriving mid-write cannot break the trace's hash chain, and one arriving during a model call stops it at once instead of being retried by the SDK;
