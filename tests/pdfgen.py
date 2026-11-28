@@ -35,6 +35,41 @@ def lines(x: float, y: float, rows: list[str], size: float = 10, step: float = 1
     return b"".join(text(x, y - i * step, r, size=size, bold=bold) for i, r in enumerate(rows))
 
 
+SCAN_W, SCAN_H = 170, 240
+
+
+def _scan_pixels() -> bytes:
+    """A greyscale picture that looks like a scanned invoice from arm's length: paper grain,
+    a heading, an address block, a table and a bold total, drawn as dark word-shaped marks.
+    No text, so nothing can read it without OCR."""
+    w, h = SCAN_W, SCAN_H
+    px = bytearray(236 - ((x * 7 + y * 13) % 9) for y in range(h) for x in range(w))
+    words = [9, 5, 12, 7, 4, 10, 6, 8, 3, 11, 5, 7, 6, 9]
+    k = 0
+
+    def line(left: int, top: int, right: int, tall: int, ink: int = 70) -> None:
+        nonlocal k
+        x = left
+        while x < right:
+            n = min(words[k % len(words)], right - x)
+            k += 1
+            for y in range(top, top + tall):
+                for xx in range(x, x + n):
+                    px[y * w + xx] = ink
+            x += n + 3
+    line(14, 16, 104, 7, 40)  # heading
+    for i in range(3):
+        line(14, 34 + i * 7, 70, 3)  # address
+        line(100, 34 + i * 7, 156, 3)  # invoice number, dates
+    for i in range(5):
+        line(14, 80 + i * 10, 120, 3)  # table rows
+        line(136, 80 + i * 10, 156, 3)  # amounts
+    line(100, 140, 156, 5, 40)  # total
+    for i in range(3):
+        line(14, 190 + i * 7, 150, 2, 110)  # small print
+    return bytes(px)
+
+
 def _obj(n: int, body: bytes) -> bytes:
     return b"%d 0 obj\n" % n + body + b"\nendobj\n"
 
@@ -60,9 +95,8 @@ def build(pages: list[bytes], *, info: dict[str, str] | None = None, annots: dic
         res = b"<< /Font << /F1 3 0 R /F2 4 0 R >>"
         if i in scan_pages:
             res += b" /XObject << /Im1 %d 0 R >>" % im
-            pixels = bytes((37 * k) % 251 for k in range(64 * 90))  # stands in for a scanned page
-            objs[im] = _stream(pixels, b"/Type /XObject /Subtype /Image /Width 64 /Height 90 /ColorSpace /DeviceGray "
-                                       b"/BitsPerComponent 8 ")
+            objs[im] = _stream(_scan_pixels(), b"/Type /XObject /Subtype /Image /Width %d /Height %d "
+                                               b"/ColorSpace /DeviceGray /BitsPerComponent 8 " % (SCAN_W, SCAN_H))
             content = b"q 595 0 0 842 0 0 cm /Im1 Do Q\n" + content  # anything else is drawn over the picture
         else:
             objs[im] = b"null"

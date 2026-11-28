@@ -267,6 +267,9 @@ def pdf_to_text(raw: bytes, doc: ParsedDoc) -> tuple[str, int, str | None]:
     for host in r["links"]:
         if host not in doc.link_domains:
             doc.link_domains.append(host)
+    if gaps:
+        what = "all of this PDF" if any(p["visible"] for p in pages) else "this PDF"
+        parts.append(f"[Nightclerk could not read {what}: {'; '.join(gaps)}]")
     text = "\n\n".join(p for p in parts if p)
     return text, total, "; ".join(gaps) or None
 
@@ -394,8 +397,7 @@ def parse_email(raw: bytes, filename: str = "message.eml") -> ParsedDoc:
                 doc.attachments.append(Attachment(fname, ctype, len(payload), not_read is None))
                 pages = f"{n_pages} page{'' if n_pages == 1 else 's'}" if n_pages else f"{len(payload)} bytes"
                 if body:
-                    tail = f"\n[Nightclerk could not read all of this PDF: {not_read}]" if not_read else ""
-                    sections.append(f"--- attachment: {fname} ({ctype}, {pages}) ---\n{body}{tail}")
+                    sections.append(f"--- attachment: {fname} ({ctype}, {pages}) ---\n{body}")
                 else:
                     sections.append(f"--- attachment: {fname} ({ctype}, {pages}): not readable by Nightclerk, "
                                     f"because {not_read} ---")
@@ -434,8 +436,7 @@ def parse_file(path: Path) -> ParsedDoc:
     )
     if ext == ".pdf":
         body, _, not_read = pdf_to_text(raw, doc)
-        tail = f"\n\n[Nightclerk could not read all of this PDF: {not_read}]" if not_read and body else ""
-        text = body + tail if body else f"[not readable by Nightclerk, because {not_read}]"
+        text = body or f"[not readable by Nightclerk, because {not_read}]"
         doc.text = _clean_chars(text, doc)
         return doc
     text = _decode_text(raw, doc)
