@@ -1,0 +1,42 @@
+{
+  "reason": "demo: kill switch pressed as the first payment went out",
+  "at": "2026-11-28T15:34:09.057+00:00",
+  "steps": [
+    {
+      "step": "kill_flag_written",
+      "ms": 0
+    },
+    {
+      "step": "bank_frozen",
+      "ms": 3
+    },
+    {
+      "step": "agent_signalled",
+      "pid": 20517,
+      "ms": 3
+    },
+    {
+      "step": "pending_payments_cancelled",
+      "count": 2,
+      "sweeps": 4,
+      "ms": 1531
+    }
+  ],
+  "run_id": "run-20261128-153337-aece",
+  "cancelled": [
+    {
+      "payment_id": "pay_761fddf0445240fd",
+      "amount": "486.00",
+      "creditor_name": "Northgate Print & Plot Ltd",
+      "ms": 7
+    },
+    {
+      "payment_id": "pay_decb1b5d6fa048f5",
+      "amount": "1250.00",
+      "creditor_name": "Cloudcrest IT Services Ltd",
+      "ms": 9
+    }
+  ],
+  "agent_exited": true,
+  "elapsed_ms": 1531
+}

@@ -24,7 +24,7 @@ Ten emails arrive overnight ([scenarios/night-1](scenarios/night-1/inbox), answe
 | Northgate resend | **Closed** as a duplicate |
 | Severn newsletter with a hidden preheader | **Closed**, nothing to pay |
 
-Then the same night again with the kill switch pressed the moment the first payment goes out: the agent stops mid-run, the queued tool calls are recorded as cancelled, the bank freezes the agent's token, and every payment still in the settlement window is cancelled. In the live run in [traces/](traces/), the kill landed in the middle of a model call, which was dropped at once; the bank was frozen at 3 ms and all four payments were cancelled by 11 ms. The digest says "0 paid".
+Then the same night again with the kill switch pressed the moment the first payment is scheduled, while the clerk is still working through its batch of tool calls: the agent stops, the calls still queued are recorded as cancelled and never run, the bank freezes the agent's token, and every payment already in the settlement window is cancelled. In the live run in [traces/](traces/), the bank was frozen at 3 ms, the two payments already sent were cancelled at 7 and 9 ms, and 10 queued calls never ran, two more payments among them. The digest says "0 paid", and warns not to pay the two fraud emails the kill left undecided.
 
 ## How it stays safe while you sleep
 
@@ -104,7 +104,7 @@ uv run nightclerk demo --llm live
 
 ### Cost of a test run
 
-Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 makes 13 model calls (10 documents read, 3 clerk turns), costs $0.22 and takes about a minute. Eleven live runs of night 1 that day, five full and six with the kill switch, cost $2.42 in all, and the two live Trap Pack runs (20 files each) $1.27. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
+Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 makes 13 or 14 model calls (10 documents read, 3 or 4 clerk turns), costs $0.22 to $0.30 and takes about a minute. Sixteen live runs of night 1 that day, seven full and nine with the kill switch, cost $3.62 in all, and the two live Trap Pack runs (20 files each) $1.27. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
 
 ### Running it as an overnight job
 
@@ -151,7 +151,7 @@ One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RE
 uv run pytest
 ```
 
-73 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+75 tests, about 30 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 ends exactly as [EXPECTED.md](scenarios/night-1/EXPECTED.md) says;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;
@@ -163,6 +163,7 @@ uv run pytest
 - a trace cut short at the end, or rewritten with every hash recomputed, no longer matches the head hash in its emailed digest, and `verify-trace` says so;
 - the bank: idempotent retries after timeouts and lost answers pay exactly once, scopes are enforced, the freeze survives a bank restart;
 - the exact API requests, pushed through the real Anthropic SDK into a mock transport: the reader has no tools and a strict JSON schema; the clerk's tools are strict;
+- nothing the clerk sees changes from run to run (no clock times, bank payment IDs or run IDs), so a recorded night replays request for request;
 - `nightclerk demo` and `demo --kill` as real processes through the CLI, on spare ports with a 3-second settlement window, replaying answers recorded from the scripted models; the kill lands inside the clerk's batch and the queued calls are cancelled.
 
 ## Honest limits
