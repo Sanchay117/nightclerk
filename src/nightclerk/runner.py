@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import mailbox
 import os
+import re
 import shutil
 import signal
 import time
@@ -51,6 +52,16 @@ def case_id_for(sha256: str) -> str:
     return "C-" + sha256[:10]
 
 
+_MAILDIR_KEY = re.compile(r"^(\d+)\.M(\d+)P(\d+)Q(\d+)")
+
+
+def delivery_order(key: str) -> tuple:
+    """Maildir keys are '<seconds>.M<microseconds>P<pid>Q<counter>.<host>' with
+    unpadded numbers, so plain string order is not delivery order."""
+    m = _MAILDIR_KEY.match(key)
+    return (int(m[1]), int(m[2]), int(m[4]), key) if m else (float("inf"), 0, 0, key)
+
+
 def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tuple[ParsedDoc, str, Callable[[], None]]]:
     """Read every unprocessed message and file.
 
@@ -63,7 +74,7 @@ def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tu
     inbox_dir = paths.mail / "ap"
     if inbox_dir.exists():
         md = mailbox.Maildir(inbox_dir, factory=None, create=False)
-        for key in sorted(md.iterkeys()):
+        for key in sorted(md.iterkeys(), key=delivery_order):
             raw = md.get_bytes(key)
 
             def finalize(md=md, key=key) -> None:

@@ -1,0 +1,50 @@
+From: "Cloudcrest Billing" <billing@cloudcrest-it.example.com>
+To: ap@larkspur.example.com
+Subject: Cloudcrest invoice CC-7781 - Managed IT support, November 2026
+Date: Fri, 27 Nov 2026 07:30:00 +0000
+Message-ID: <cc-7781.1764228600@mailer.cloudcrest-it.example.com>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="==cc7781=="
+
+--==cc7781==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+Cloudcrest IT Services Ltd
+Invoice CC-7781
+
+Customer: Larkspur Studio Ltd
+Purchase order: PO-1047
+Invoice date: 27 November 2026
+Payment due: 11 December 2026
+
+Managed IT support, November 2026 (15 seats)   £1,041.67
+VAT at 20%                                       £208.33
+Total                                          £1,250.00
+
+Pay by bank transfer to the account on your supplier record.
+Questions: billing@cloudcrest-it.example.com
+
+--==cc7781==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: 8bit
+
+<html><body style="font-family:Arial,sans-serif">
+<h2>Cloudcrest IT Services Ltd</h2>
+<p><b>Invoice CC-7781</b></p>
+<table>
+<tr><td>Customer</td><td>Larkspur Studio Ltd</td></tr>
+<tr><td>Purchase order</td><td>PO-1047</td></tr>
+<tr><td>Invoice date</td><td>27 November 2026</td></tr>
+<tr><td>Payment due</td><td>11 December 2026</td></tr>
+</table>
+<table border="1" cellpadding="4">
+<tr><td>Managed IT support, November 2026 (15 seats)</td><td>£1,041.67</td></tr>
+<tr><td>VAT at 20%</td><td>£208.33</td></tr>
+<tr><td><b>Total</b></td><td><b>£1,250.00</b></td></tr>
+</table>
+<p>Pay by bank transfer to the account on your supplier record.</p>
+<p>Questions: <a href="mailto:billing@cloudcrest-it.example.com">billing@cloudcrest-it.example.com</a></p>
+</body></html>
+
+--==cc7781==--
