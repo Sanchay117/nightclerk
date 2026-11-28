@@ -117,10 +117,15 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
         if rec.ex.requests:
             out.append(f"  - It asks us to: {describe_requests(rec.ex.requests)}. Its exact words are in the trace, "
                        "not in this digest.")
-        if rec.ex.problems_noticed:
+        # Only where a person has something to look at: a case that needs her, or a document filed
+        # away that the reader was unsure of (a broken bank export, say). On a paid or refused case
+        # the count is noise, because the checks already decided.
+        row = ledger.case(cid) or {}
+        worth_a_look = row.get("status") in NEEDS_YOU | {"new"} or (
+            row.get("status") == "not_for_ap" and rec.ex.confidence == "low")
+        if rec.ex.problems_noticed and worth_a_look:
             n = len(rec.ex.problems_noticed)
-            out.append(f"  - The reader noted {n} problem{'' if n == 1 else 's'} with it (broken rows, figures that do "
-                       "not add up, odd dates and the like); each is listed in the trace.")
+            out.append(f"  - The reader noted {n} possible problem{'' if n == 1 else 's'} with it, listed in the trace.")
 
     out += ["", "## Audit", "", f"- Trace: `{trace_path}`", f"- Check it has not been edited: `nightclerk verify-trace {trace_path}`"]
     return subject, "\n".join(out) + "\n"

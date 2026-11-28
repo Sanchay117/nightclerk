@@ -296,8 +296,10 @@ def test_sender_words_never_reach_an_email_or_the_digest(sandbox):
     from nightclerk.trace import read_events
 
     sandbox.deliver(INBOX)
+    # Fernbank (held for a PO) gets two reader problems: the digest counts them, never quotes them.
+    forms = dict(FORMS, **{"FC-0419": dict(FORMS["FC-0419"], problems_noticed=["PROBLEM-ALPHA here", "PROBLEM-BETA here"])})
     r = Runner(sandbox.paths, sandbox.policy, llm_mode="live", cassette=None,
-               llm_factory=ScriptedLLM.factory(by_subject(FORMS), RulesClerk(), [])).run()
+               llm_factory=ScriptedLLM.factory(by_subject(forms), RulesClerk(), [])).run()
     quotes = [q["quote"] for f in FORMS.values() for q in f.get("requests", [])]
     events = read_events(Path(r["trace"]))
     mails = [e["data"] for e in events if e["type"] == "email_sent"]
@@ -306,7 +308,8 @@ def test_sender_words_never_reach_an_email_or_the_digest(sandbox):
     for q in quotes:
         assert q not in digest and not any(q in m["body"] or q in m["subject"] for m in mails), q
     assert "It asks us to: change the bank details we pay" in digest
-    assert "The reader noted 2 problems with it" in digest  # Halden; the problems themselves stay in the trace
-    assert "sender domain ha1den-eng uses a digit 1" not in digest
+    assert digest.count("The reader noted 2 possible problems with it, listed in the trace.") == 1  # Fernbank only
+    assert "PROBLEM-ALPHA" not in digest and "sender domain ha1den-eng uses a digit 1" not in digest
+    assert not any("PROBLEM-ALPHA" in m["body"] or "ha1den-eng uses" in m["body"] for m in mails)
     kept = json.dumps([e["data"] for e in events if e["type"] == "reader_result"], ensure_ascii=False)
     assert all(json.dumps(q, ensure_ascii=False)[1:-1] in kept for q in quotes)

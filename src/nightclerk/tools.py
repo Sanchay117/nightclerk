@@ -444,11 +444,7 @@ class Tools:
         ]
         if rec.ex.requests:
             lines.append(f"  It asks us to: {describe_requests(rec.ex.requests)}.")
-            lines.append(f"  Its exact words are in the audit trace (case {rec.case_id}), not in this email, "
-                         "so nothing the sender wrote reaches you through Nightclerk.")
-        if rec.ex.problems_noticed:
-            n = len(rec.ex.problems_noticed)
-            lines.append(f"  The reader noted {n} problem{'' if n == 1 else 's'} with it; each is listed in the trace.")
+            lines.append(f"  Its exact words are in the audit trace (case {rec.case_id}), not in this email.")
         lines += ["", "Nothing has been paid for this case. Do not reply to or call any contact details in the original message."]
         sent = ctx.outbox.send(kind="owner_alert", to=ctx.policy.owner_email,
                                subject=subject or f"[Nightclerk {severity}] {f['doc_kind'].replace('_', ' ')} needs your attention",
