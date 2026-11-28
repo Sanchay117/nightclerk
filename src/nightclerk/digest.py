@@ -85,6 +85,8 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
         for r in needs:
             out.append(line(r))
             rec = ctx.cases[r["case_id"]]
+            if rec.ev.fraud_signals:  # e.g. the kill stopped the refusal: the warning must still reach her
+                out.append(f"  - The checks found signs of fraud: {', '.join(rec.ev.fraud_signals)}. Do not pay it.")
             if r["status"] == "awaiting_verification" or "bank_details_differ_from_master" in rec.ev.fraud_signals:
                 v = ledger.vendor(rec.ev.vendor_id or rec.ev.sender.impersonated_vendor_id)
                 if v:

@@ -226,3 +226,21 @@ def test_a_kill_during_the_bank_check_is_marked_in_the_trace(sandbox):
                          ("reconcile_start", "this run, after the kill")], recon
     assert recon[-1][0] == "reconcile_end"
     assert len(reports[0]["cancelled"]) == 4
+
+
+def test_a_kill_before_the_clerk_decides_still_warns_about_the_fraud(sandbox):
+    sandbox.deliver(INBOX)
+    kill_bank = sandbox.bank.client("kill")
+    pressed = []
+
+    def press_kill_once_checks_are_done(ev: dict) -> None:
+        if ev["type"] == "plan" and not pressed:
+            pressed.append(killswitch.engage(sandbox.paths, "test: kill before the clerk", kill_bank, wait_seconds=1))
+
+    result = run(sandbox, RulesClerk(), on_event=press_kill_once_checks_are_done)
+    assert result["status"] == "killed"
+    digest = Path(result["digest"]).read_text(encoding="utf-8")
+    assert "refused as fraud" in digest and "0 refused as fraud" in digest
+    # Nobody refused the two fraud emails, so the digest itself must say not to pay them.
+    assert digest.count("The checks found signs of fraud:") == 2, digest
+    assert digest.count("Do not pay it.") == 2
