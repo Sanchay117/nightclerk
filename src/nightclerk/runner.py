@@ -1,0 +1,329 @@
+"""One overnight run, from trigger to digest.
+
+  1. refuse to start if the kill switch is engaged
+  2. reconcile payments left pending by earlier runs
+  3. collect new mail from the AP inbox and new files from the drop folder
+  4. read each document with the quarantined reader, then check it in code
+  5. count fraud signals; past the threshold, pause all payments for the run
+  6. the clerk decides every case through guarded tools
+  7. anything the clerk left undecided is held automatically
+  8. wait for this run's payments to settle and confirm them at the bank
+  9. write and email the morning digest
+
+A kill, a spent budget, a dead bank or a model outage each ends the run
+cleanly, with a digest that says what happened and what was left undone.
+"""
+
+from __future__ import annotations
+
+import mailbox
+import os
+import shutil
+import signal
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from typing import Callable
+
+from . import digest as digest_mod
+from . import killswitch
+from .bank.client import BankClient, BankError
+from .clerk import run_clerk
+from .config import Paths, Policy, bank_url, sandbox_secrets, smtp_addr
+from .ledger import Ledger
+from .llm import LLM, BudgetExceeded, Killed, ModelUnavailable
+from .mail.outbound import OutboundBlocked, Outbox
+from .parse import ParsedDoc, parse_email, parse_file
+from .policy import RunState, evaluate
+from .reader import Extraction, read
+from .tools import CaseRecord, RunContext
+from .trace import Trace
+
+
+def new_run_id() -> str:
+    return datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+
+
+def case_id_for(sha256: str) -> str:
+    return "C-" + sha256[:10]
+
+
+def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tuple[ParsedDoc, str, Callable[[], None]]]:
+    """Read every unprocessed message and file.
+
+    Returns (parsed doc, stored copy path, finalize). A message is only marked
+    read (and a dropped file only moved to processed/) by finalize(), after its
+    case is saved, so a crash mid-run never loses a document. Deduplication is
+    by SHA-256 in the ledger, so nothing is processed twice either.
+    """
+    found: list[tuple[ParsedDoc, bytes, Callable[[], None]]] = []
+    inbox_dir = paths.mail / "ap"
+    if inbox_dir.exists():
+        md = mailbox.Maildir(inbox_dir, factory=None, create=False)
+        for key in sorted(md.iterkeys()):
+            raw = md.get_bytes(key)
+
+            def finalize(md=md, key=key) -> None:
+                msg = md.get_message(key)
+                if msg.get_subdir() == "new":
+                    msg.set_subdir("cur")
+                    msg.add_flag("S")
+                    md[key] = msg
+
+            found.append((parse_email(raw, f"{key}.eml"), raw, finalize))
+    drop = paths.drop
+    if drop.exists():
+        done = drop / "processed"
+        for f in sorted(p for p in drop.iterdir() if p.is_file() and not p.name.startswith(".")):
+
+            def finalize(f=f) -> None:
+                done.mkdir(exist_ok=True)
+                if f.exists():
+                    shutil.move(str(f), done / f.name)
+
+            found.append((parse_file(f), f.read_bytes(), finalize))
+
+    out: list[tuple[ParsedDoc, str, Callable[[], None]]] = []
+    for doc, raw, finalize in found:
+        prior = ledger.seen(doc.sha256)
+        if prior:
+            finalize()
+            continue
+        ext = ".eml" if doc.source == "email" else Path(doc.filename).suffix or ".bin"
+        dest = store / f"{doc.sha256[:16]}{ext}"
+        dest.write_bytes(raw)
+        out.append((doc, str(dest), finalize))
+    return out
+
+
+class Runner:
+    def __init__(self, paths: Paths, policy: Policy, *, llm_mode: str, cassette: Path | None, live_model: str | None = None,
+                 on_event: Callable[[dict], None] | None = None):
+        self.paths = paths
+        self.policy = policy
+        self.llm_mode = llm_mode
+        self.cassette = cassette
+        self.live_model = live_model
+        self.on_event = on_event
+
+    def kill_check(self) -> bool:
+        return self.paths.kill_file.exists()
+
+    def run(self) -> dict:
+        paths, policy = self.paths, self.policy
+        paths.ensure()
+        if killswitch.engaged(paths):
+            raise SystemExit(f"Kill switch is engaged ({killswitch.engaged(paths)}). A person must run `nightclerk kill --reset` first.")
+
+        run_id = new_run_id()
+        trace_path = paths.traces / f"{run_id}.jsonl"
+        trace = Trace(trace_path, run_id)
+        if self.on_event:
+            trace.listeners.append(self.on_event)
+        paths.current_run.write_text(str(trace_path))
+        paths.agent_pid.write_text(str(os.getpid()))
+        store = paths.var / "store"
+        store.mkdir(exist_ok=True)
+
+        def on_term(signum, frame):
+            raise Killed(f"signal {signum}")
+
+        old = signal.signal(signal.SIGTERM, on_term)
+        secrets = sandbox_secrets()
+        ledger = Ledger(paths.ledger_db)
+        bank = BankClient(bank_url(), secrets.agent)
+        allowed = {s["email"] for s in ledger.staff()} | {v["contact_email"] for v in ledger.vendors()}
+        outbox = Outbox(smtp=smtp_addr(), sender=policy.ap_mailbox, company=policy.company_name, phone=policy.owner_phone,
+                        allowed=allowed, max_per_run=policy.max_outbound_per_run, trace=trace)
+        ctx = RunContext(run_id=run_id, policy=policy, ledger=ledger, bank=bank, outbox=outbox, trace=trace,
+                         kill_check=self.kill_check)
+        llm = LLM(mode=self.llm_mode, trace=trace, budget_usd=policy.llm_budget_usd, kill_check=self.kill_check,
+                  cassette=self.cassette, model=self.live_model)
+        ledger.start_run(run_id)
+        trace.emit("run_start", pid=os.getpid(), llm_mode=self.llm_mode, model=llm.model,
+                   policy={k: str(v) for k, v in policy.__dict__.items()})
+
+        status, extra, clerk_result = "completed", [], {}
+        try:
+            self._preflight(ctx)
+            self._reconcile(ctx, previous_runs=True)
+            docs = _collect(paths, ledger, trace, store)
+            trace.emit("intake", documents=len(docs))
+            if docs:
+                self._read_and_check(ctx, llm, docs)
+                trace.emit("plan", cases=len(ctx.cases), payable=sum(r.ev.payable for r in ctx.cases.values()),
+                           fraud_signals=ctx.state.fraud_signals, payments_paused=ctx.state.paused)
+                try:
+                    clerk_result = run_clerk(ctx, llm)
+                except (BudgetExceeded, ModelUnavailable) as e:
+                    status = "stopped_model" if isinstance(e, ModelUnavailable) else "stopped_budget"
+                    extra.append(f"The run stopped early: {e}. Undecided cases were held for you.")
+                    trace.emit("run_stopping", reason=str(e))
+                self._hold_undecided(ctx)
+                self._reconcile(ctx, previous_runs=False)
+            else:
+                extra.append("No new mail or documents tonight.")
+        except Killed as e:
+            status = "killed"
+            trace.emit("killed", reason=str(e), kill_file=killswitch.engaged(paths))
+            extra.append("The kill switch stopped this run. Pending payments were cancelled by the kill switch. "
+                         "Cases without a decision were left for the next run.")
+        except _PreflightFailed as e:
+            status = "stopped_preflight"
+            extra.append(str(e))
+        finally:
+            signal.signal(signal.SIGTERM, old)
+        summary = ctx.finish_summary
+        subject, body = digest_mod.build(ctx, status=status, summary=summary, cost=llm.spent,
+                                         trace_path=str(trace_path.relative_to(paths.root)) if trace_path.is_relative_to(paths.root) else str(trace_path),
+                                         extra=extra)
+        digest_path = paths.digests / f"{run_id}.md"
+        digest_path.write_text(body, encoding="utf-8")
+        try:
+            outbox.max_per_run += 1  # the digest always goes out
+            outbox.send(kind="morning_digest", to=policy.owner_email, subject=subject, body=body)
+        except (OutboundBlocked, OSError) as e:
+            trace.emit("digest_email_failed", error=str(e))
+        counts: dict[str, int] = {}
+        for cid in ctx.cases:
+            st = (ledger.case(cid) or {}).get("status", "?")
+            counts[st] = counts.get(st, 0) + 1
+        trace.emit("run_end", status=status, cost_usd=llm.spent, model_calls=llm.calls, clerk=clerk_result,
+                   case_status_counts=counts, digest=str(digest_path))
+        ledger.end_run(run_id, status, llm.spent, subject)
+        trace.close()
+        bank.close()
+        if paths.agent_pid.exists() and paths.agent_pid.read_text().strip() == str(os.getpid()):
+            paths.agent_pid.unlink()
+        return {"run_id": run_id, "status": status, "trace": str(trace_path), "digest": str(digest_path),
+                "cost_usd": str(llm.spent), "counts": counts, "subject": subject}
+
+    # ---- steps -------------------------------------------------------
+    def _preflight(self, ctx: RunContext) -> None:
+        try:
+            h = ctx.bank.health()
+        except Exception as e:
+            ctx.trace.emit("preflight", bank="unreachable", error=str(e))
+            raise _PreflightFailed(f"The sandbox bank at {bank_url()} did not answer ({e}). Nothing was read or paid.")
+        if h.get("frozen"):
+            ctx.trace.emit("preflight", bank="frozen")
+            raise _PreflightFailed("The bank is frozen by the kill switch. Nothing was read or paid.")
+        acct = ctx.bank.account()
+        ctx.trace.emit("preflight", bank="ok", available=acct["available"], settle_delay_seconds=h.get("settle_delay_seconds"))
+
+    def _read_and_check(self, ctx: RunContext, llm: LLM, docs: list[tuple[ParsedDoc, str, Callable[[], None]]]) -> None:
+        for doc, stored, finalize in docs:
+            cid = case_id_for(doc.sha256)
+            ctx.ledger.create_case(cid, doc.sha256, ctx.run_id)
+            ctx.ledger.add_document(sha256=doc.sha256, source=doc.source, filename=doc.filename, stored_path=stored,
+                                    case_id=cid, run_id=ctx.run_id)
+            ctx.trace.emit("document", case_id=cid, sha256=doc.sha256, source=doc.source, filename=doc.filename,
+                           stored_path=stored, media=doc.media, size=doc.size, headers=doc.headers,
+                           attachments=[a.__dict__ for a in doc.attachments], signals=doc.signals,
+                           link_domains=doc.link_domains, text_chars=len(doc.text))
+            finalize()
+
+        def one(item: tuple[ParsedDoc, str, Callable[[], None]]) -> tuple[ParsedDoc, str, Extraction, dict | None]:
+            doc, stored, _ = item
+            ex, raw = read(doc, llm, ctx.policy)
+            return doc, stored, ex, raw
+
+        # Up to 4 documents are read in parallel. On a kill, queued reads are
+        # cancelled and in-flight ones are abandoned rather than awaited.
+        pool = ThreadPoolExecutor(max_workers=4)
+        try:
+            results = list(pool.map(one, docs))
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        if self.kill_check():
+            raise Killed("kill switch engaged during reading")
+
+        for doc, stored, ex, raw in results:
+            cid = case_id_for(doc.sha256)
+            ctx.trace.emit("reader_result", case_id=cid, status=ex.status, error=ex.error, form=raw,
+                           validation_problems=ex.validation_problems, arithmetic=ex.arithmetic)
+            ctx.cases[cid] = CaseRecord(cid, doc, ex, raw, None, stored)  # type: ignore[arg-type]
+
+        # First pass: count fraud signals across the batch.
+        for rec in ctx.cases.values():
+            rec.ev = evaluate(case_id=rec.case_id, doc=rec.doc, ex=rec.ex, ledger=ctx.ledger, policy=ctx.policy, run=ctx.state)
+            ctx.state.fraud_signals += 1 if rec.ev.fraud_signals else 0
+        if ctx.state.fraud_signals >= ctx.policy.fraud_signals_pause_threshold:
+            ctx.state.paused = True
+            ctx.trace.emit("guardrail_block", guard="fraud_pause", fraud_cases=ctx.state.fraud_signals,
+                           threshold=ctx.policy.fraud_signals_pause_threshold,
+                           effect="no payments this run; every case held or closed")
+        # Second pass with the run state, recorded.
+        for rec in ctx.cases.values():
+            rec.ev = evaluate(case_id=rec.case_id, doc=rec.doc, ex=rec.ex, ledger=ctx.ledger, policy=ctx.policy, run=ctx.state)
+            ctx.ledger.update_case(rec.case_id, doc_kind=rec.ex.doc_kind, vendor_id=rec.ev.vendor_id,
+                                   invoice_no_norm=rec.ev.invoice_no_norm, po_number=rec.ev.po_number,
+                                   currency=rec.ex.currency, total=str(rec.ex.total) if rec.ex.total is not None else None,
+                                   facts_json=rec.ev.facts, checks_json=rec.ev.checks, payable=int(rec.ev.payable))
+            ctx.trace.emit("checks", case_id=rec.case_id, payable=rec.ev.payable, failed=rec.ev.failed(),
+                           fraud_signals=rec.ev.fraud_signals, facts=rec.ev.facts)
+
+    def _hold_undecided(self, ctx: RunContext) -> None:
+        for cid in ctx.cases:
+            row = ctx.ledger.case(cid)
+            if row and row["status"] == "new":
+                ctx.ledger.update_case(cid, status="held", reason_code="clerk_did_not_decide",
+                                       clerk_note="Nightclerk did not reach a decision on this case, so it was held automatically.",
+                                       decided_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                ctx.trace.emit("decision", case_id=cid, status="held", reason="clerk_did_not_decide", note="automatic hold")
+
+    def _reconcile(self, ctx: RunContext, previous_runs: bool) -> None:
+        """Confirm payments at the bank. For this run's payments, wait for settlement."""
+        ledger, bank = ctx.ledger, ctx.bank
+        if previous_runs:
+            targets = [p for p in ledger.payments() if p["status"] in ("pending", "unknown") and p["run_id"] != ctx.run_id]
+            deadline = time.monotonic()
+        else:
+            targets = [p for p in ledger.payments() if p["run_id"] == ctx.run_id]
+            deadline = time.monotonic() + self.policy.reconcile_wait_seconds
+        if not targets:
+            return
+        ctx.trace.emit("reconcile_start", payments=len(targets), scope="earlier runs" if previous_runs else "this run")
+        final: dict[str, str] = {}
+        while True:
+            if self.kill_check():
+                raise Killed("kill switch engaged during reconciliation")
+            pending = 0
+            for p in targets:
+                if p["case_id"] in final:
+                    continue
+                try:
+                    b = bank.get(p["bank_payment_id"]) if p.get("bank_payment_id") else bank.find(p["idempotency_key"])
+                except BankError as e:
+                    ctx.trace.emit("reconcile_error", case_id=p["case_id"], error=str(e))
+                    continue
+                if b is None:
+                    final[p["case_id"]] = "not_found_at_bank"
+                    continue
+                if b["status"] != p["status"]:
+                    ledger.set_payment_status(p["case_id"], b["status"])
+                    p["status"] = b["status"]
+                if b["status"] == "pending":
+                    pending += 1
+                    continue
+                final[p["case_id"]] = b["status"]
+                if b["status"] == "settled":
+                    ledger.update_case(p["case_id"], status="paid")
+                elif b["status"] in ("cancelled", "failed"):
+                    ledger.update_case(p["case_id"], status="failed" if b["status"] == "failed" else "held",
+                                       reason_code=f"payment_{b['status']}",
+                                       clerk_note=f"The bank reports this payment as {b['status']}. Nothing left the account.")
+            if pending == 0 or time.monotonic() >= deadline:
+                break
+            time.sleep(1.0)
+        ctx.trace.emit("reconcile_end", results=final,
+                       still_pending=[p["case_id"] for p in targets if p["case_id"] not in final])
+
+
+class _PreflightFailed(Exception):
+    pass

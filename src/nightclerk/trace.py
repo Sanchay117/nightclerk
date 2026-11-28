@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 GENESIS = "0" * 64
 
@@ -52,6 +52,7 @@ class Trace:
         self._seq = 0
         self._prev = GENESIS
         self._t0 = time.monotonic()
+        self.listeners: list[Callable[[dict], None]] = []
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size:
             *_, last = path.read_text(encoding="utf-8").splitlines()
@@ -76,7 +77,12 @@ class Trace:
             self._fh.write(canonical(rec) + "\n")
             self._fh.flush()
             self._prev = digest
-            return rec
+        for fn in self.listeners:  # display only; a failing listener never breaks the audit trail
+            try:
+                fn(rec)
+            except Exception:
+                pass
+        return rec
 
     def close(self) -> None:
         with self._lock:

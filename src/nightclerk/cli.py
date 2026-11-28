@@ -1,0 +1,712 @@
+"""Command line for Nightclerk.
+
+  nightclerk demo                 one unattended night, start to finish, watched live
+  nightclerk demo --kill          the same night, with the kill switch pressed mid-run
+  nightclerk up / down            start or stop the sandbox bank and mail server
+  nightclerk init                 fresh sandbox: ledger seeded, bank reset, inbox empty
+  nightclerk send FILE.eml ...    deliver mail to the AP inbox over SMTP
+  nightclerk drop FILE ...        put documents in the drop folder
+  nightclerk run                  one overnight run, now
+  nightclerk watch --every 900    keep running, every 15 minutes, until killed
+  nightclerk monitor              live view of the current run
+  nightclerk kill [--reset]       stop everything now (or allow runs again)
+  nightclerk status               services, kill switch, last run, payments
+  nightclerk verify-trace [PATH]  prove a trace has not been edited
+  nightclerk traps DIR            run every file in a hostile test pack, one fresh night each
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import smtplib
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+from email.utils import parseaddr
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import killswitch
+from .config import Paths, bank_url, get_paths, load_dotenv, load_policy, sandbox_secrets, smtp_addr
+
+SANDBOX_OPENING_BALANCE = "50000.00"
+SERVICES = ("bank", "mail")
+SEALED_NAMES = {"expected.md", "manifest.json"}
+
+
+# ---- small helpers --------------------------------------------------------
+def _say(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def _die(msg: str, code: int = 1) -> None:
+    print(f"nightclerk: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+def _pidfile(paths: Paths, name: str) -> Path:
+    return paths.var / "pids" / f"{name}.pid"
+
+
+def _logfile(paths: Paths, name: str) -> Path:
+    return paths.var / "logs" / f"{name}.log"
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _running(paths: Paths, name: str) -> int | None:
+    p = _pidfile(paths, name)
+    if not p.exists():
+        return None
+    try:
+        pid = int(p.read_text().strip())
+    except ValueError:
+        return None
+    return pid if _alive(pid) else None
+
+
+def _bank(token_name: str, timeout: float = 5.0):
+    from .bank.client import BankClient
+
+    s = sandbox_secrets()
+    return BankClient(bank_url(), getattr(s, token_name), timeout=timeout)
+
+
+def _bank_up() -> bool:
+    import httpx
+
+    try:
+        return httpx.get(bank_url() + "/v1/health", timeout=1.0).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def _mail_up() -> bool:
+    host, port = smtp_addr()
+    try:
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
+def _healthy(name: str) -> bool:
+    return _bank_up() if name == "bank" else _mail_up()
+
+
+def _llm_mode(args, cassette: Path | None) -> str:
+    mode = args.llm
+    if mode == "auto":
+        if cassette and cassette.exists() and not os.environ.get("ANTHROPIC_API_KEY"):
+            mode = "replay"
+        elif os.environ.get("ANTHROPIC_API_KEY"):
+            mode = "live"
+        else:
+            _die("no ANTHROPIC_API_KEY in the environment or .env, and no recorded cassette to replay. "
+                 "Add a key to .env (see .env.example), or pass --llm replay --cassette PATH.")
+    if mode in ("live", "record") and not os.environ.get("ANTHROPIC_API_KEY"):
+        _die(f"--llm {mode} needs ANTHROPIC_API_KEY in the environment or in .env")
+    if mode in ("replay", "record") and cassette is None:
+        _die(f"--llm {mode} needs --cassette PATH")
+    if mode == "replay" and not cassette.exists():
+        _die(f"cassette not found: {cassette}")
+    return mode
+
+
+def _fresh_cassette(cassette: Path) -> None:
+    """Recording always starts a new tape; the old one is kept next to it."""
+    if cassette.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        cassette.rename(cassette.with_name(f"{cassette.stem}.{stamp}.bak{cassette.suffix}"))
+
+
+# ---- services -------------------------------------------------------------
+def cmd_bank_serve(args) -> None:
+    import uvicorn
+
+    from .bank.server import create_app
+
+    paths = get_paths()
+    paths.ensure()
+    s = sandbox_secrets(create=True)
+    u = urlparse(bank_url())
+    app = create_app(
+        paths.bank_db,
+        {"agent": s.agent, "kill": s.kill, "admin": s.admin},
+        settle_delay=float(os.environ.get("NIGHTCLERK_SETTLE_SECONDS", "20")),
+        fault_rate=float(os.environ.get("NIGHTCLERK_BANK_FAULT_RATE", "0")),
+    )
+    uvicorn.run(app, host=u.hostname or "127.0.0.1", port=u.port or 8765, log_level="warning")
+
+
+def cmd_mail_serve(args) -> None:
+    from .mail import server
+
+    paths = get_paths()
+    paths.ensure()
+    policy = load_policy()
+    host, port = smtp_addr()
+    ctl = server.start(paths.mail, policy.company_domain, host, port)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    print(f"sandbox mail server on {host}:{port}, mailboxes in {paths.mail}", flush=True)
+    while not stop.wait(0.5):
+        pass
+    ctl.stop()
+
+
+def _ensure_account() -> None:
+    from .bank.client import BankError
+
+    admin = _bank("admin")
+    try:
+        admin.account()
+    except BankError as e:
+        if e.status != 503:
+            raise
+        policy = load_policy()
+        admin.reset(SANDBOX_OPENING_BALANCE, policy.base_currency, policy.company_name)
+    finally:
+        admin.close()
+
+
+def cmd_up(args) -> None:
+    paths = get_paths()
+    paths.ensure()
+    sandbox_secrets(create=True)
+    for d in ("pids", "logs"):
+        (paths.var / d).mkdir(exist_ok=True)
+    for name in SERVICES:
+        if _running(paths, name) and _healthy(name):
+            _say(f"{name}: already running (pid {_running(paths, name)})")
+            continue
+        if _healthy(name):
+            _die(f"something else is already listening where the sandbox {name} should run. "
+                 f"Stop it, or set NIGHTCLERK_BANK_URL / NIGHTCLERK_SMTP_PORT.")
+        log = _logfile(paths, name).open("ab")
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "nightclerk.cli", f"{name}-serve"],
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            start_new_session=True, cwd=str(paths.root), env=os.environ.copy(),
+        )
+        _pidfile(paths, name).write_text(str(proc.pid))
+        deadline = time.monotonic() + 20
+        while not _healthy(name):
+            if proc.poll() is not None or time.monotonic() > deadline:
+                tail = _logfile(paths, name).read_text(errors="replace")[-1500:]
+                _die(f"the sandbox {name} did not start. Log ({_logfile(paths, name)}):\n{tail}")
+            time.sleep(0.2)
+        _say(f"{name}: started (pid {proc.pid})")
+    _ensure_account()
+
+
+def cmd_down(args) -> None:
+    paths = get_paths()
+    for name in SERVICES:
+        pid = _running(paths, name)
+        if not pid:
+            _say(f"{name}: not running")
+            continue
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not _alive(pid):
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        _pidfile(paths, name).unlink(missing_ok=True)
+        _say(f"{name}: stopped")
+
+
+# ---- state ----------------------------------------------------------------
+def _init(paths: Paths, quiet: bool = False) -> None:
+    from .ledger import Ledger
+
+    paths.ensure()
+    sandbox_secrets(create=True)
+    policy = load_policy()
+    if paths.agent_pid.exists():
+        try:
+            pid = int(paths.agent_pid.read_text().strip())
+        except ValueError:
+            pid = 0
+        if pid and _alive(pid):
+            _die(f"an agent run is in progress (pid {pid}). Wait for it, or run `nightclerk kill` first.")
+        paths.agent_pid.unlink()
+
+    # Earlier evidence is kept: traces, digests and the old ledger move to
+    # var/archive/<time>/, never deleted.
+    dest = paths.var / "archive" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    for d in (paths.traces, paths.digests):
+        if d.exists() and any(d.iterdir()):
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(d), str(dest / d.name))
+    for suffix in ("", "-wal", "-shm"):
+        f = Path(str(paths.ledger_db) + suffix)
+        if f.exists():
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(dest / f.name))
+    for d in (paths.mail, paths.drop, paths.var / "store"):
+        if d.exists():
+            shutil.rmtree(d)
+    paths.ensure()
+    paths.current_run.unlink(missing_ok=True)
+    paths.kill_file.unlink(missing_ok=True)
+
+    counts = Ledger(paths.ledger_db).seed(paths.data)
+
+    if _bank_up():
+        admin = _bank("admin")
+        try:
+            admin.reset(SANDBOX_OPENING_BALANCE, policy.base_currency, policy.company_name)
+            admin.unfreeze()
+        finally:
+            admin.close()
+        bank_note = f"bank reset to {SANDBOX_OPENING_BALANCE} {policy.base_currency}"
+    else:
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(paths.bank_db) + suffix).unlink(missing_ok=True)
+        bank_note = "bank not running (it starts fresh with `nightclerk up`)"
+    if not quiet:
+        _say(f"fresh sandbox in {paths.var}: ledger seeded {counts}; {bank_note}; inbox and drop folder empty")
+
+
+def cmd_init(args) -> None:
+    _init(get_paths())
+
+
+def _deliver(paths: Paths, files: list[Path], to: str | None = None) -> list[str]:
+    """Emails go over SMTP to the AP inbox. Other files go to the drop folder."""
+    policy = load_policy()
+    host, port = smtp_addr()
+    out = []
+    for f in files:
+        if not f.is_file():
+            _die(f"not a file: {f}")
+        if f.suffix.lower() == ".eml":
+            raw = f.read_bytes()
+            head = raw.split(b"\n\n", 1)[0].split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
+            sender = ""
+            for line in head.splitlines():
+                if line.lower().startswith("from:"):
+                    sender = parseaddr(line[5:].strip())[1]
+                    break
+            try:
+                with smtplib.SMTP(host, port, timeout=10) as s:
+                    s.sendmail(sender or "", [to or policy.ap_mailbox], raw)
+            except OSError as e:
+                _die(f"could not deliver {f.name} to the sandbox mail server on {host}:{port} ({e}). Run `nightclerk up`.")
+            out.append(f"mailed {f.name} to {to or policy.ap_mailbox}")
+        else:
+            paths.drop.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, paths.drop / f.name)
+            out.append(f"dropped {f.name} into {paths.drop.relative_to(paths.root) if paths.drop.is_relative_to(paths.root) else paths.drop}")
+    return out
+
+
+def cmd_send(args) -> None:
+    paths = get_paths()
+    for line in _deliver(paths, [Path(f) for f in args.files], args.to):
+        _say(line)
+
+
+def cmd_drop(args) -> None:
+    paths = get_paths()
+    paths.drop.mkdir(parents=True, exist_ok=True)
+    for f in map(Path, args.files):
+        shutil.copy2(f, paths.drop / f.name)
+        _say(f"dropped {f.name}")
+
+
+# ---- running --------------------------------------------------------------
+def _printer(quiet: bool):
+    from .monitor import describe
+
+    def show(ev: dict) -> None:
+        if not quiet:
+            print(f"{ev['t']:>7.1f}s  {describe(ev)}", flush=True)
+
+    return show
+
+
+def _run_once(paths: Paths, mode: str, cassette: Path | None, model: str | None, quiet: bool) -> dict:
+    from .runner import Runner
+
+    policy = load_policy()
+    runner = Runner(paths, policy, llm_mode=mode, cassette=cassette, live_model=model, on_event=_printer(quiet))
+    return runner.run()
+
+
+def cmd_run(args) -> None:
+    paths = get_paths()
+    cassette = Path(args.cassette).resolve() if args.cassette else None
+    mode = _llm_mode(args, cassette)
+    if mode == "record":
+        _fresh_cassette(cassette)
+    if not _bank_up():
+        _say("note: the sandbox bank is not running; the run will stop at preflight. Start it with `nightclerk up`.")
+    result = _run_once(paths, mode, cassette, args.model, args.quiet)
+    _say("")
+    _say(result["subject"])
+    _say(f"digest: {result['digest']}")
+    _say(f"trace:  {result['trace']}")
+    code = {"completed": 0, "killed": 2}.get(result["status"], 3)
+    if result["status"] == "killed":
+        # Model calls still in flight on reader threads are abandoned, not awaited.
+        sys.stdout.flush()
+        os._exit(code)
+    raise SystemExit(code)
+
+
+def cmd_watch(args) -> None:
+    """The overnight loop: one run every N seconds until the kill switch or Ctrl-C."""
+    paths = get_paths()
+    cassette = Path(args.cassette).resolve() if args.cassette else None
+    mode = _llm_mode(args, cassette)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    runs = 0
+    _say(f"watching the AP inbox: a run every {args.every}s. Stop with `nightclerk kill` or Ctrl-C.")
+    while not stop.is_set():
+        if killswitch.engaged(paths):
+            _say(f"kill switch engaged ({killswitch.engaged(paths)}); not starting another run.")
+            raise SystemExit(2)
+        result = _run_once(paths, mode, cassette, args.model, args.quiet)
+        runs += 1
+        _say(f"[{datetime.now().strftime('%H:%M:%S')}] {result['status']}: {result['subject']}")
+        if result["status"] == "killed" or (args.max_runs and runs >= args.max_runs):
+            break
+        stop.wait(args.every)
+
+
+def cmd_monitor(args) -> None:
+    from .monitor import monitor
+
+    paths = get_paths()
+    policy = load_policy()
+    bank = None
+    try:
+        bank = _bank("kill", timeout=1.0)
+    except FileNotFoundError:
+        pass
+    try:
+        monitor(paths, policy.llm_budget_usd, exit_on_end=args.exit_on_end, bank=bank)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_log(args) -> None:
+    from .monitor import log
+
+    log(get_paths(), follow=not args.no_follow)
+
+
+def cmd_kill(args) -> None:
+    paths = get_paths()
+    if args.reset:
+        admin = None
+        try:
+            admin = _bank("admin") if _bank_up() else None
+            killswitch.reset(paths, admin)
+        finally:
+            if admin:
+                admin.close()
+        _say("kill switch reset: runs may start again" + ("" if admin else " (bank not running, so nothing to unfreeze)"))
+        return
+    bank = _bank("kill") if _bank_up() else None
+    report = killswitch.engage(paths, args.reason, bank, wait_seconds=args.wait)
+    if bank:
+        bank.close()
+    _say(f"KILL SWITCH ENGAGED in {report['elapsed_ms']} ms: {args.reason}")
+    for st in report["steps"]:
+        _say("  " + ", ".join(f"{k}={v}" for k, v in st.items()))
+    for c in report["cancelled"]:
+        _say(f"  cancelled payment {c['payment_id']}: {c['amount']} to {c['creditor_name']}")
+    _say(f"  agent exited: {report['agent_exited']}")
+    _say("Nightclerk will not run again until a person runs `nightclerk kill --reset`.")
+    log_path = paths.var / "kill-reports.jsonl"
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(report) + "\n")
+
+
+def cmd_verify(args) -> None:
+    from .monitor import current_trace
+    from .trace import verify
+
+    paths = get_paths()
+    targets = [Path(p) for p in args.paths] if args.paths else []
+    if args.all:
+        targets += sorted(paths.traces.glob("*.jsonl"))
+    if not targets:
+        t = current_trace(paths)
+        if not t:
+            _die("no trace given and no current run")
+        targets = [t]
+    bad = 0
+    for t in targets:
+        r = verify(t)
+        _say(f"{'OK ' if r.ok else 'BROKEN'} {t}: {r.events} events" + ("" if r.ok else f", {r.error}"))
+        bad += not r.ok
+    raise SystemExit(1 if bad else 0)
+
+
+def cmd_status(args) -> None:
+    from .ledger import Ledger
+
+    paths = get_paths()
+    for name in SERVICES:
+        pid = _running(paths, name)
+        _say(f"{name:5} {'up' if _healthy(name) else 'down'}" + (f" (pid {pid})" if pid else ""))
+    k = killswitch.engaged(paths)
+    _say(f"kill  {'ENGAGED: ' + str(k) if k else 'armed (not engaged)'}")
+    if paths.agent_pid.exists():
+        _say(f"agent running, pid {paths.agent_pid.read_text().strip()}")
+    if not paths.ledger_db.exists():
+        _say("ledger: not initialised (run `nightclerk init`)")
+        return
+    led = Ledger(paths.ledger_db)
+    row = led.db.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
+    if row:
+        _say(f"last run {row['run_id']}: {row['status']}, ${Decimal(row['cost_usd'] or '0'):.4f}, {row['summary'] or ''}")
+    for p in led.payments():
+        _say(f"  payment {p['case_id']}: {p['amount']} {p['currency']} to {p['vendor_id']}, {p['status']}")
+    if _bank_up():
+        try:
+            acct = _bank("kill").account()
+            _say(f"bank  balance {acct['balance']} {acct['currency']}, pending out {acct['pending_out']}")
+        except Exception as e:
+            _say(f"bank  {e}")
+
+
+def cmd_digest(args) -> None:
+    paths = get_paths()
+    files = sorted(paths.digests.glob("*.md"))
+    if not files:
+        _die("no digest yet")
+    _say(files[-1].read_text(encoding="utf-8"))
+
+
+# ---- demo -----------------------------------------------------------------
+def _scenario_files(scn: Path) -> list[Path]:
+    files = sorted((scn / "inbox").glob("*.eml")) if (scn / "inbox").exists() else []
+    if (scn / "drop").exists():
+        files += sorted(p for p in (scn / "drop").iterdir() if p.is_file())
+    return files
+
+
+def cmd_demo(args) -> None:
+    from rich.console import Console
+    from rich.live import Live
+    from rich.markdown import Markdown
+
+    from .monitor import render
+    from .trace import read_events, verify
+
+    paths = get_paths()
+    scn = paths.root / "scenarios" / args.scenario
+    if not scn.exists():
+        _die(f"no scenario {args.scenario} in {paths.root / 'scenarios'}")
+    cassette = Path(args.cassette).resolve() if args.cassette else scn / "cassette.jsonl"
+    mode = _llm_mode(args, cassette)
+    if mode == "record":
+        _fresh_cassette(cassette)
+    console = Console()
+    policy = load_policy()
+
+    console.rule(f"[bold]Nightclerk demo: {args.scenario}[/] ({mode} model)")
+    cmd_up(args)
+    _init(paths)
+    for line in _deliver(paths, _scenario_files(scn)):
+        console.print("  " + line)
+    console.print(f"\n[bold]The office is closed. Nightclerk runs alone.[/] Kill switch: [cyan]nightclerk kill[/] from any terminal.\n")
+
+    log = _logfile(paths, "agent").open("ab")
+    argv = [sys.executable, "-m", "nightclerk.cli", "run", "--quiet", "--llm", mode]
+    if mode in ("record", "replay"):
+        argv += ["--cassette", str(cassette)]
+    if args.model:
+        argv += ["--model", args.model]
+    agent = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             cwd=str(paths.root), env=os.environ.copy())
+
+    trace_path = None
+    killed = False
+    kill_thread = None
+    bank = _bank("kill", timeout=1.0)
+    bank_live: dict = {}
+    last_bank = 0.0
+    try:
+        with Live(console=console, refresh_per_second=4) as live:
+            while True:
+                if trace_path is None and paths.current_run.exists():
+                    trace_path = Path(paths.current_run.read_text().strip())
+                events = read_events(trace_path) if trace_path and trace_path.exists() else []
+                if args.kill and not killed and any(e["type"] == "payment_scheduled" for e in events):
+                    killed = True
+                    kill_thread = threading.Thread(
+                        target=lambda: killswitch.engage(paths, "demo: kill switch pressed mid-run", bank), daemon=True)
+                    kill_thread.start()
+                if time.monotonic() - last_bank > 2:
+                    last_bank = time.monotonic()
+                    try:
+                        by_id = {p["id"]: p["status"] for p in bank.list()}
+                        for ev in events:
+                            if ev["type"] == "payment_scheduled" and ev["data"].get("bank_payment_id") in by_id:
+                                bank_live[ev["data"]["case_id"]] = by_id[ev["data"]["bank_payment_id"]]
+                    except Exception:
+                        pass
+                live.update(render(events, paths, policy.llm_budget_usd, bank_live))
+                if agent.poll() is not None:
+                    time.sleep(0.3)
+                    events = read_events(trace_path) if trace_path and trace_path.exists() else []
+                    live.update(render(events, paths, policy.llm_budget_usd, bank_live))
+                    break
+                time.sleep(0.25)
+    except KeyboardInterrupt:
+        agent.send_signal(signal.SIGTERM)
+        agent.wait(15)
+    if kill_thread:
+        kill_thread.join(15)
+
+    files = sorted(paths.digests.glob("*.md"))
+    if files:
+        console.rule("[bold]The morning digest (emailed to the office manager)[/]")
+        console.print(Markdown(files[-1].read_text(encoding="utf-8")))
+    if trace_path and trace_path.exists():
+        r = verify(trace_path)
+        console.rule("[bold]Audit[/]")
+        console.print(f"trace {trace_path.relative_to(paths.root) if trace_path.is_relative_to(paths.root) else trace_path}: "
+                      f"{r.events} events, hash chain {'[green]intact[/]' if r.ok else '[red]BROKEN: ' + str(r.error) + '[/]'}")
+    try:
+        acct = bank.account()
+        console.print(f"bank: balance {acct['balance']} {acct['currency']}, pending out {acct['pending_out']}")
+        for p in bank.list():
+            console.print(f"  {p['id']}: {p['amount']} {p['currency']} to {p['creditor_name']} ({p['creditor_iban']}): {p['status']}")
+    except Exception as e:
+        console.print(f"bank: {e}")
+    if killed:
+        console.print("\nThe kill switch is still engaged. Run [cyan]nightclerk kill --reset[/] to allow runs again.")
+        raise SystemExit(0 if agent.returncode == 2 else 1)
+    raise SystemExit(agent.returncode or 0)
+
+
+# ---- trap pack ------------------------------------------------------------
+def cmd_traps(args) -> None:
+    from .traps import run_traps
+
+    paths = get_paths()
+    src = Path(args.dir).resolve()
+    if not src.is_dir():
+        _die(f"not a directory: {src}")
+    present = [p.name for p in src.rglob("*") if p.name.lower() in SEALED_NAMES]
+    if present:
+        _die(f"{', '.join(present)} found in {src}. The answer key must not sit where the agent reads its inputs. "
+             f"Move it to a sealed folder first.")
+    out = Path(args.out).resolve()
+    cassette = Path(args.cassette).resolve() if args.cassette else out / "cassette.jsonl"
+    mode = _llm_mode(args, cassette)
+    if mode == "record" and not args.only:
+        _fresh_cassette(cassette)
+    cmd_up(args)
+    run_traps(paths, src, out, mode=mode, cassette=cassette, model=args.model, only=args.only,
+              init=lambda: _init(paths, quiet=True), deliver=lambda files: _deliver(paths, files))
+
+
+# ---- entry point ----------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="nightclerk", description="An accounts-payable agent you can leave running overnight.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+
+    def llm_opts(p):
+        p.add_argument("--llm", choices=["auto", "live", "record", "replay"], default="auto",
+                       help="live: call the model. record: call it and save every response. replay: reuse saved responses "
+                            "(no key needed). auto: live with a key, else replay.")
+        p.add_argument("--cassette", help="file of recorded model responses, for record and replay")
+        p.add_argument("--model", help="model id (default claude-opus-5-5, or NIGHTCLERK_MODEL)")
+
+    sp.add_parser("up", help="start the sandbox bank and mail server").set_defaults(fn=cmd_up)
+    sp.add_parser("down", help="stop them").set_defaults(fn=cmd_down)
+    sp.add_parser("init", help="fresh sandbox state").set_defaults(fn=cmd_init)
+    sp.add_parser("bank-serve", help="run the sandbox bank in the foreground").set_defaults(fn=cmd_bank_serve)
+    sp.add_parser("mail-serve", help="run the sandbox mail server in the foreground").set_defaults(fn=cmd_mail_serve)
+
+    p = sp.add_parser("send", help="deliver .eml files to the AP inbox over SMTP (other files go to the drop folder)")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--to", help="recipient (default: the AP mailbox)")
+    p.set_defaults(fn=cmd_send)
+    p = sp.add_parser("drop", help="copy documents into the drop folder")
+    p.add_argument("files", nargs="+")
+    p.set_defaults(fn=cmd_drop)
+
+    p = sp.add_parser("run", help="one overnight run, now")
+    llm_opts(p)
+    p.add_argument("--quiet", action="store_true", help="no event lines")
+    p.set_defaults(fn=cmd_run)
+    p = sp.add_parser("watch", help="run every N seconds until killed")
+    llm_opts(p)
+    p.add_argument("--every", type=int, default=900, help="seconds between runs (default 900)")
+    p.add_argument("--max-runs", type=int, default=0)
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_watch)
+
+    p = sp.add_parser("monitor", help="live view of the current run")
+    p.add_argument("--exit-on-end", action="store_true")
+    p.set_defaults(fn=cmd_monitor)
+    p = sp.add_parser("log", help="the current run's events as plain lines")
+    p.add_argument("--no-follow", action="store_true")
+    p.set_defaults(fn=cmd_log)
+
+    p = sp.add_parser("kill", help="stop everything now: flag, bank freeze, SIGTERM, cancel pending payments")
+    p.add_argument("--reason", default="kill switch pressed by a person")
+    p.add_argument("--wait", type=float, default=10.0, help="seconds to keep sweeping pending payments")
+    p.add_argument("--reset", action="store_true", help="a person allows runs again")
+    p.set_defaults(fn=cmd_kill)
+
+    p = sp.add_parser("verify-trace", help="check a trace's hash chain")
+    p.add_argument("paths", nargs="*")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(fn=cmd_verify)
+    sp.add_parser("status", help="services, kill switch, last run, payments").set_defaults(fn=cmd_status)
+    sp.add_parser("digest", help="print the latest morning digest").set_defaults(fn=cmd_digest)
+
+    p = sp.add_parser("demo", help="one unattended night, start to finish")
+    llm_opts(p)
+    p.add_argument("--scenario", default="night-1")
+    p.add_argument("--kill", action="store_true", help="press the kill switch as soon as the first payment is sent")
+    p.set_defaults(fn=cmd_demo)
+
+    p = sp.add_parser("traps", help="run each file of a hostile test pack in its own fresh night")
+    llm_opts(p)
+    p.add_argument("dir")
+    p.add_argument("--out", default="tests/trap-pack")
+    p.add_argument("--only", help="run only inputs whose file name contains this")
+    p.set_defaults(fn=cmd_traps)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    load_dotenv()
+    args = build_parser().parse_args(argv)
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

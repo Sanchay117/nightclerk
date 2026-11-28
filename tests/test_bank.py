@@ -121,3 +121,21 @@ def test_should_stop_blocks_attempts(bank_factory):
     with pytest.raises(BankError):
         pay(c, should_stop=lambda: True)
     assert c.list() == []
+
+
+def test_freeze_blocks_agent_creates_until_admin_unfreezes(bank_factory):
+    bank = bank_factory(settle_delay=30)
+    agent, kill, admin = bank.client("agent"), bank.client("kill"), bank.client("admin")
+    with pytest.raises(BankError) as e:
+        agent.freeze("agent cannot freeze")  # agent token lacks the scope
+    assert e.value.status == 403
+    kill.freeze("kill switch test")
+    with pytest.raises(BankError) as e:
+        pay(agent, key="nc-after-freeze-1")
+    assert e.value.status == 423
+    assert agent.list() == []
+    with pytest.raises(BankError):
+        kill.unfreeze()  # only admin can lift it
+    admin.unfreeze()
+    p, _ = pay(agent, key="nc-after-unfreeze-1")
+    assert p["status"] == "pending"

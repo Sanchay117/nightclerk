@@ -74,6 +74,12 @@ class BankClient:
     def cancel(self, payment_id: str, reason: str) -> dict:
         return self._check(self._http.post(f"/v1/payments/{payment_id}/cancel", json={"reason": reason}))  # type: ignore[return-value]
 
+    def freeze(self, reason: str) -> dict:
+        return self._check(self._http.post("/v1/freeze", json={"reason": reason}))  # type: ignore[return-value]
+
+    def unfreeze(self) -> dict:
+        return self._check(self._http.post("/v1/admin/unfreeze"))  # type: ignore[return-value]
+
     def reset(self, opening_balance: str, currency: str, name: str) -> dict:
         return self._check(  # type: ignore[return-value]
             self._http.post(

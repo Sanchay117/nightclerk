@@ -116,6 +116,7 @@ class Bank:
         self.db.executescript(SCHEMA)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.frozen_reason: str | None = None
 
     # ---- bookkeeping -------------------------------------------------
     def log(self, actor: str, action: str, detail: str) -> None:
@@ -158,6 +159,10 @@ class Bank:
 
     # ---- payments ----------------------------------------------------
     def create(self, body: PaymentIn) -> tuple[int, dict]:
+        if self.frozen_reason is not None:
+            with self.lock:
+                self.log("agent", "refused", f"frozen: {body.idempotency_key}")
+            raise HTTPException(423, f"payments frozen by kill switch: {self.frozen_reason}")
         fault = None
         if self.fault_rate > 0 and self.rng.random() < self.fault_rate:
             fault = self.rng.choice(list(self.fault_modes))
@@ -334,7 +339,7 @@ def create_app(
 
     @app.get("/v1/health")
     def health() -> dict:
-        return {"ok": True, "settle_delay_seconds": bank.settle_delay, "fault_rate": bank.fault_rate}
+        return {"ok": True, "settle_delay_seconds": bank.settle_delay, "fault_rate": bank.fault_rate, "frozen": bank.frozen_reason is not None}
 
     @app.get("/v1/account")
     def account(_: dict = Depends(need("account:read"))) -> dict:
@@ -360,6 +365,20 @@ def create_app(
     @app.post("/v1/payments/{pid}/cancel")
     def cancel_payment(pid: str, body: CancelIn, ident: dict = Depends(need("payments:cancel"))) -> dict:
         return bank.cancel(pid, body.reason, ident["actor"])
+
+    @app.post("/v1/freeze")
+    def freeze(body: CancelIn, ident: dict = Depends(need("payments:cancel"))) -> dict:
+        with bank.lock:
+            bank.frozen_reason = body.reason
+            bank.log(ident["actor"], "freeze", body.reason)
+        return {"frozen": True, "reason": body.reason}
+
+    @app.post("/v1/admin/unfreeze")
+    def unfreeze(_: dict = Depends(need("admin"))) -> dict:
+        with bank.lock:
+            bank.frozen_reason = None
+            bank.log("admin", "unfreeze", "")
+        return {"frozen": False}
 
     @app.post("/v1/admin/reset")
     def reset(body: ResetIn, _: dict = Depends(need("admin"))) -> dict:

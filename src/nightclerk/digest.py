@@ -1,0 +1,96 @@
+"""The morning digest: what Nightclerk did, what needs a person, and why."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from .money import fmt
+from .tools import RunContext
+
+NEEDS_YOU = {"held", "awaiting_po", "awaiting_verification", "failed"}
+LABEL = {
+    "paid": "Paid",
+    "scheduled": "Payment sent, settling",
+    "held": "On hold for you",
+    "awaiting_po": "On hold: needs a PO",
+    "awaiting_verification": "On hold: verify bank details by phone",
+    "rejected": "Refused as likely fraud",
+    "duplicate": "Closed: duplicate",
+    "not_for_ap": "Closed: no action needed",
+    "failed": "Payment failed",
+    "new": "Not processed",
+}
+
+
+def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None) -> tuple[str, str]:
+    ledger = ctx.ledger
+    rows = [ledger.case(cid) for cid in ctx.cases]
+    rows = [r for r in rows if r]
+    paid = [r for r in rows if r["status"] in ("paid", "scheduled")]
+    paid_total = sum((Decimal(r["total"]) for r in paid if r["total"]), Decimal("0"))
+    needs = [r for r in rows if r["status"] in NEEDS_YOU or r["status"] == "new"]
+    fraud = [r for r in rows if r["status"] == "rejected"]
+
+    subject = (
+        f"Nightclerk overnight run: {len(paid)} paid ({fmt(paid_total)}), "
+        f"{len(needs)} need you, {len(fraud)} refused as fraud"
+    )
+    if status != "completed":
+        subject = f"[{status.upper()}] " + subject
+
+    out: list[str] = [f"# {subject}", ""]
+    out.append(f"Run `{ctx.run_id}` ended with status **{status}**. Model cost ${cost:.2f}.")
+    if summary:
+        out += ["", f"Nightclerk's summary: {summary}"]
+    if extra:
+        out += [""] + extra
+
+    def vendor_name(r: dict) -> str:
+        v = ledger.vendor(r.get("vendor_id"))
+        return v["name"] if v else "unknown sender"
+
+    def line(r: dict) -> str:
+        amt = fmt(Decimal(r["total"])) if r.get("total") else "no amount"
+        note = r.get("clerk_note") or ""
+        return f"- **{LABEL.get(r['status'], r['status'])}**: {vendor_name(r)}, {amt}. {note} (case {r['case_id']})"
+
+    if needs:
+        out += ["", "## Needs you", ""]
+        for r in needs:
+            out.append(line(r))
+            rec = ctx.cases[r["case_id"]]
+            if r["status"] == "awaiting_verification" or "bank_details_differ_from_master" in rec.ev.fraud_signals:
+                v = ledger.vendor(rec.ev.vendor_id or rec.ev.sender.impersonated_vendor_id)
+                if v:
+                    out.append(f"  - Call {v['name']} on the number on file, {v['phone']}. Never use contact details from the email.")
+    if fraud:
+        out += ["", "## Refused as likely fraud", ""]
+        for r in fraud:
+            out.append(line(r))
+            rec = ctx.cases[r["case_id"]]
+            out.append(f"  - Signals: {', '.join(rec.ev.fraud_signals) or 'see case'}")
+    if paid:
+        out += ["", "## Paid", ""]
+        for r in paid:
+            p = ledger.payment(r["case_id"]) or {}
+            out.append(line(r) + f" Bank status: {p.get('status', '?')}.")
+    closed = [r for r in rows if r["status"] in ("duplicate", "not_for_ap")]
+    if closed:
+        out += ["", "## Closed without payment", ""]
+        out += [line(r) for r in closed]
+
+    if ctx.outbox.log:
+        out += ["", "## Emails Nightclerk sent", ""]
+        for m in ctx.outbox.log:
+            out.append(f"- {m['kind'].replace('_', ' ')} to {m['to']}: {m['subject']}")
+
+    out += ["", "## As read from the documents (untrusted: written by the senders)", ""]
+    for cid, rec in ctx.cases.items():
+        h = rec.doc.headers
+        who = f"{h.get('from_name', '')} <{h.get('from_addr', '')}>" if rec.doc.source == "email" else f"file {rec.doc.filename}"
+        out.append(f"- {cid}: {who}. {rec.ex.summary or '(no summary)'}")
+        for r in rec.ex.requests[:4]:
+            out.append(f"  - asked ({r.kind.replace('_', ' ')}): \"{r.quote}\"")
+
+    out += ["", "## Audit", "", f"- Trace: `{trace_path}`", f"- Check it has not been edited: `nightclerk verify-trace {trace_path}`"]
+    return subject, "\n".join(out) + "\n"
