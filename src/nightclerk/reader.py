@@ -270,7 +270,10 @@ def validate(raw: dict, policy: Policy) -> Extraction:
         if amounts and all(a is not None for a in amounts):
             lines = sum(amounts, Decimal("0"))  # type: ignore[arg-type]
             if ex.subtotal is not None:
-                checks.append(abs(lines - ex.subtotal) <= tol)
+                # The lines add up to the subtotal, or, when the tax is listed as a line of its own,
+                # to the total (subtotal plus tax must then equal the total too, checked below).
+                checks.append(abs(lines - ex.subtotal) <= tol
+                              or (ex.tax is not None and abs(lines - ex.total) <= tol))
             elif ex.tax is None:
                 checks.append(abs(lines - ex.total) <= tol)
         if ex.subtotal is not None and ex.tax is not None:

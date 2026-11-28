@@ -166,6 +166,12 @@ def test_kill_switch_mid_run(sandbox):
     assert "killed" in types and "tool_cancelled" in types
     assert types.count("payment_scheduled") == 1
     assert verify(Path(result["trace"])).ok
+    # The digest says which queued payments the kill stopped, so nobody reads them as done.
+    stopped = [e["data"]["input"]["case_id"] for e in events
+               if e["type"] == "tool_cancelled" and e["data"]["tool"] == "schedule_payment"]
+    digest = sorted(sandbox.paths.digests.glob("*.md"))[-1].read_text(encoding="utf-8")
+    assert stopped and "## Stopped by the kill switch before it happened" in digest
+    assert all(f"(case {cid}): payment not sent." in digest for cid in stopped)
 
     pays = admin(sandbox).list()
     assert len(pays) == 1 and pays[0]["status"] == "cancelled"

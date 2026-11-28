@@ -15,6 +15,12 @@ file a moment earlier. A second kill would only cut the report short, so from
 the first Killed on, SIGTERM is noted and ignored. The wind-down is bounded
 (at most about 8 seconds of bank checks) and the kill switch keeps cancelling
 pending payments by itself the whole time.
+
+Killed is a BaseException, like KeyboardInterrupt, so no `except Exception`
+can swallow it. That matters most inside the Anthropic SDK: it wraps any
+Exception raised while a request is in flight as a connection error and
+retries it, so a kill that landed during a model call used to wait for the
+retried call to finish (found in a live kill run on 28 Nov 2026).
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ import threading
 from contextlib import contextmanager
 
 
-class Killed(Exception):
+class Killed(BaseException):
     """The kill switch is engaged. Creating one marks the process as stopping."""
 
     def __init__(self, *args) -> None:

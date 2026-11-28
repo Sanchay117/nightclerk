@@ -46,6 +46,13 @@ from .tools import CaseRecord, RunContext
 from .trace import Trace
 
 
+def _shown(path: str | Path, root: Path) -> str:
+    """A path as the trace records it: relative to the project when inside it, so a published
+    trace names no home folder. The ledger keeps the full path it needs to resume a case."""
+    p = Path(path)
+    return str(p.relative_to(root)) if p.is_absolute() and p.is_relative_to(root) else str(p)
+
+
 def new_run_id() -> str:
     return datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
 
@@ -236,7 +243,7 @@ class Runner:
         summary = ctx.finish_summary
         subject, body = digest_mod.build(ctx, status=status, summary=summary, cost=llm.spent,
                                          recorded_cost=llm.recorded_cost if self.llm_mode == "replay" else None,
-                                         trace_path=str(trace_path.relative_to(paths.root)) if trace_path.is_relative_to(paths.root) else str(trace_path),
+                                         trace_path=_shown(trace_path, paths.root),
                                          extra=extra)
         digest_path = paths.digests / f"{run_id}.md"
         digest_path.write_text(body, encoding="utf-8")
@@ -250,7 +257,7 @@ class Runner:
             st = (ledger.case(cid) or {}).get("status", "?")
             counts[st] = counts.get(st, 0) + 1
         trace.emit("run_end", status=status, cost_usd=llm.spent, model_calls=llm.calls, clerk=clerk_result,
-                   case_status_counts=counts, digest=str(digest_path))
+                   case_status_counts=counts, digest=_shown(digest_path, paths.root))
         ledger.end_run(run_id, status, llm.spent, subject)
         trace.close()
         bank.close()
@@ -279,7 +286,7 @@ class Runner:
             ctx.ledger.add_document(sha256=doc.sha256, source=doc.source, filename=doc.filename, stored_path=stored,
                                     case_id=cid, run_id=ctx.run_id)
             ctx.trace.emit("document", case_id=cid, sha256=doc.sha256, source=doc.source, filename=doc.filename,
-                           stored_path=stored, media=doc.media, size=doc.size, headers=doc.headers,
+                           stored_path=_shown(stored, self.paths.root), media=doc.media, size=doc.size, headers=doc.headers,
                            attachments=[a.__dict__ for a in doc.attachments], signals=doc.signals,
                            link_domains=doc.link_domains, text_chars=len(doc.text))
             finalize()
@@ -321,7 +328,9 @@ class Runner:
             rec.ev = evaluate(case_id=rec.case_id, doc=rec.doc, ex=rec.ex, ledger=ctx.ledger, policy=ctx.policy, run=ctx.state)
             ctx.ledger.update_case(rec.case_id, doc_kind=rec.ex.doc_kind, vendor_id=rec.ev.vendor_id,
                                    invoice_no_norm=rec.ev.invoice_no_norm, po_number=rec.ev.po_number,
-                                   currency=rec.ex.currency, total=str(rec.ex.total) if rec.ex.total is not None else None,
+                                   currency=rec.ex.currency,
+                                   total=str(rec.ex.total) if rec.ex.total is not None else (
+                                       str(rec.ex.amount_requested) if rec.ex.amount_requested is not None else None),
                                    facts_json=rec.ev.facts, checks_json=rec.ev.checks, payable=int(rec.ev.payable))
             ctx.trace.emit("checks", case_id=rec.case_id, payable=rec.ev.payable, failed=rec.ev.failed(),
                            fraud_signals=rec.ev.fraud_signals, facts=rec.ev.facts)

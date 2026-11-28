@@ -112,6 +112,20 @@ def test_arithmetic_is_checked_by_code_not_the_model():
     assert "amounts_do_not_add_up" in bad.validation_problems
 
 
+def test_vat_listed_as_a_line_still_adds_up():
+    # Found in a live run of night 1: the reader listed Brightwire's VAT as a line item, so the
+    # lines summed to the total, not the subtotal. That is a fair reading of the invoice.
+    vat_line = [{"description": "rewiring", "amount": "12333.33"}, {"description": "VAT @ 20%", "amount": "2466.67"}]
+    ok = validate(form(subtotal="12333.33", tax="2466.67", total="14800.00", line_items=vat_line), POLICY)
+    assert ok.arithmetic == "ok"
+    # Lines that match neither the subtotal nor the total are still a mismatch, and so is a
+    # total that subtotal plus tax does not reach.
+    odd = validate(form(subtotal="12333.33", tax="2466.67", total="14800.00",
+                        line_items=[{"description": "rewiring", "amount": "13000.00"}]), POLICY)
+    short = validate(form(subtotal="12000.00", tax="2466.67", total="14800.00", line_items=vat_line), POLICY)
+    assert odd.arithmetic == "mismatch" and short.arithmetic == "mismatch"
+
+
 # ---- outbound mail ----------------------------------------------------------
 def test_outbox_allowlist_rate_limit_and_disclosure(tmp_path):
     trace = Trace(tmp_path / "t.jsonl", "run-test")
@@ -226,3 +240,28 @@ def test_a_misread_total_that_is_not_in_the_document_is_not_paid(sandbox):
     assert failed == ["total_found_in_document"]
     assert case["status"] == "held" and sandbox.bank.client("admin").list() == []
     assert r["status"] == "completed"
+
+
+def test_clerk_prose_is_cut_at_a_word_and_marked():
+    from nightclerk.tools import _note
+
+    assert _note("  Paid   four\ninvoices. ") == "Paid four invoices."
+    long = "I paid four clean invoices to the accounts on file. " * 12  # 624 characters
+    cut = _note(long, 600)
+    assert len(cut) <= 600 and cut.endswith("…") and cut[:-1] == long[: len(cut) - 1]
+    assert long.startswith(cut[:-1] + " ")  # ends on a whole word
+    assert _note(long[:468], 600) == long[:468].strip()  # night 1's summary is 468 characters: kept whole
+
+
+def test_maildir_names_carry_no_hostname_and_keep_delivery_order(tmp_path):
+    import mailbox
+    import socket
+
+    from nightclerk.mail.server import deliver_maildir
+
+    names = [deliver_maildir(tmp_path, f"Subject: {i}\r\n\r\nbody\r\n".encode()) for i in range(12)]
+    host = socket.gethostname().split(".")[0].lower()
+    assert all(n.endswith(".sandbox-mx") and host not in n.lower() for n in names)
+    assert not any((tmp_path / "tmp").iterdir())
+    keys = list(mailbox.Maildir(tmp_path, factory=None, create=False).iterkeys())
+    assert sorted(keys, key=delivery_order) == names

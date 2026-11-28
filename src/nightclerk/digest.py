@@ -20,6 +20,14 @@ LABEL = {
     "failed": "Payment failed",
     "new": "Not decided yet (goes back in the queue next run)",
 }
+# Tool calls with an effect outside the ledger. If the kill switch stopped one before it started,
+# the digest says so, because the clerk's own note may already describe it as done.
+NOT_RUN = {
+    "schedule_payment": "payment not sent",
+    "send_vendor_verification_notice": "the notice to the real vendor was not sent; call them on the number on file",
+    "ask_owner_for_po": "the email asking you for a purchase order was not sent",
+    "alert_owner": "an alert to you was not sent",
+}
 
 
 def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None,
@@ -45,7 +53,8 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
     out: list[str] = [f"# {subject}", ""]
     cost_note = f"Model cost ${cost:.2f}."
     if recorded_cost is not None:
-        cost_note = f"Model cost $0.00: replayed from a recording of a live run that cost ${recorded_cost:.2f}."
+        cost_note = (f"Model cost $0.00: the model's answers were replayed from a recording "
+                     f"(they cost ${recorded_cost:.2f} when recorded live).")
     out.append(f"Run `{ctx.run_id}` ended with status **{status}**. {cost_note}")
     if summary:
         out += ["", f"Nightclerk's summary: {summary}"]
@@ -58,8 +67,16 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
 
     def line(r: dict) -> str:
         amt = fmt(Decimal(r["total"])) if r.get("total") else "no amount"
-        note = r.get("clerk_note") or ""
-        return f"- **{LABEL.get(r['status'], r['status'])}**: {vendor_name(r)}, {amt}. {note} (case {r['case_id']})"
+        parts = [f"- **{LABEL.get(r['status'], r['status'])}**: {vendor_name(r)}, {amt}.", r.get("clerk_note") or "",
+                 f"(case {r['case_id']})"]
+        return " ".join(p for p in parts if p)
+
+    not_run = [(n, NOT_RUN[n["tool"]]) for n in ctx.not_run if n["tool"] in NOT_RUN]
+    if not_run:
+        out += ["", "## Stopped by the kill switch before it happened", ""]
+        for n, what in not_run:
+            r = ledger.case(n["case_id"]) if n.get("case_id") else None
+            out.append(f"- {vendor_name(r)} (case {r['case_id']}): {what}." if r else f"- {what[0].upper()}{what[1:]}.")
 
     if needs:
         out += ["", "## Needs you", ""]

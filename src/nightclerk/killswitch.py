@@ -83,7 +83,8 @@ def engage(paths: Paths, reason: str, bank: BankClient | None, wait_seconds: flo
                 for p in bank.list(status="pending"):
                     try:
                         bank.cancel(p["id"], f"kill switch: {reason}")
-                        cancelled.append({"payment_id": p["id"], "amount": p["amount"], "creditor_name": p["creditor_name"]})
+                        cancelled.append({"payment_id": p["id"], "amount": p["amount"], "creditor_name": p["creditor_name"],
+                                          "ms": int((time.monotonic() - t0) * 1000)})
                     except BankError as e:
                         if e.status != 409:  # 409: it settled or was cancelled in between
                             report["steps"].append({"step": "cancel_failed", "payment_id": p["id"], "error": str(e)})

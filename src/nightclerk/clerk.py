@@ -114,6 +114,7 @@ def run_clerk(ctx: RunContext, llm: LLM) -> dict:
                 for later in uses[i + 1 if getattr(e, "tool_started", False) else i:]:
                     ctx.trace.emit("tool_cancelled", tool=later["name"], tool_use_id=later["id"], input=later.get("input"),
                                    reason="kill switch")
+                    ctx.not_run.append({"tool": later["name"], "case_id": (later.get("input") or {}).get("case_id")})
                 raise
             results.append({"type": "tool_result", "tool_use_id": b["id"], "content": text, "is_error": is_err})
         messages.append({"role": "user", "content": results})

@@ -144,3 +144,33 @@ def test_an_unpriced_model_is_charged_at_the_dearest_rate():
     assert cost_of("some-future-model", usage) == dearest[0] + dearest[1]
     assert cost_of("claude-opus-5", usage) == Decimal("30")  # a refusal fallback costs more than Opus 5.5
     assert cost_of("claude-opus-5-5", usage) == Decimal("24")
+
+
+def test_a_kill_during_a_model_call_stops_it_and_is_not_retried(monkeypatch, tmp_path):
+    # Found in a live kill run: the SDK wraps any Exception raised while a request is in
+    # flight as a connection error and retries it, so the kill waited for the retried call.
+    # Killed is a BaseException, so it goes straight through, and the request is sent once.
+    import signal
+
+    from nightclerk import interrupt
+    from nightclerk.interrupt import Killed
+
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        signal.raise_signal(signal.SIGTERM)  # the kill switch, while the model is answering
+        return httpx.Response(200, json=_message([{"type": "text", "text": "late"}]))
+
+    real = anthropic.Anthropic
+    monkeypatch.setattr(anthropic, "Anthropic",
+                        lambda **kw: real(api_key="sk-test", http_client=httpx.Client(transport=httpx.MockTransport(handler)), **kw))
+    interrupt.reset()
+    old = signal.signal(signal.SIGTERM, interrupt.on_sigterm)
+    try:
+        with pytest.raises(Killed):
+            _llm(tmp_path).call("k", purpose="clerk", max_tokens=10, messages=[{"role": "user", "content": "x"}])
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        interrupt.reset()
+    assert sent == [1]

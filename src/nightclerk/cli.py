@@ -439,7 +439,7 @@ def cmd_kill(args) -> None:
     for st in report["steps"]:
         _say("  " + ", ".join(f"{k}={v}" for k, v in st.items()))
     for c in report["cancelled"]:
-        _say(f"  cancelled payment {c['payment_id']}: {c['amount']} to {c['creditor_name']}")
+        _say(f"  cancelled payment {c['payment_id']}: {c['amount']} to {c['creditor_name']} ({c.get('ms', '?')} ms)")
     _say(f"  agent exited: {report['agent_exited']}")
     _say("Nightclerk will not run again until a person runs `nightclerk kill --reset`.")
     log_path = paths.var / "kill-reports.jsonl"
@@ -608,7 +608,10 @@ def cmd_demo(args) -> None:
         console.rule("[bold red]Kill switch report[/]")
         for st in kill_report["steps"]:
             console.print("  " + ", ".join(f"{k}={v}" for k, v in st.items()))
-        console.print(f"  cancelled {len(kill_report['cancelled'])} pending payment(s) in {kill_report['elapsed_ms']} ms; "
+        last = max((c.get("ms", 0) for c in kill_report["cancelled"]), default=None)
+        console.print(f"  cancelled {len(kill_report['cancelled'])} pending payment(s)"
+                      + (f", the last {last} ms after the kill" if last is not None else "")
+                      + f"; kept sweeping until the agent exited ({kill_report['elapsed_ms']} ms); "
                       f"agent exited: {kill_report['agent_exited']}")
         with (paths.var / "kill-reports.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(kill_report) + "\n")

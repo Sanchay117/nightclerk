@@ -70,6 +70,7 @@ class RunContext:
     bank_failures: int = 0
     finished: bool = False
     finish_summary: str = ""
+    not_run: list[dict] = field(default_factory=list)  # tool calls the kill switch stopped before they started
 
 
 def _s(schema_props: dict, required: list[str]) -> dict:
@@ -150,8 +151,12 @@ for spec in TOOL_SPECS:
     spec["strict"] = True
 
 
-def _note(s: Any) -> str:
-    return re.sub(r"\s+", " ", str(s or "")).strip()[:300]
+def _note(s: Any, limit: int = 300) -> str:
+    """One line of the clerk's prose, at most `limit` characters, cut at a word with the cut marked."""
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    if len(s) <= limit:
+        return s
+    return s[: limit - 1].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
 
 
 def _safe_domain(d: str) -> str:
@@ -457,5 +462,5 @@ class Tools:
         if undecided:
             raise ToolError(f"{len(undecided)} cases still have no decision: {', '.join(undecided)}")
         self.ctx.finished = True
-        self.ctx.finish_summary = _note(a.get("summary", ""))[:600]
+        self.ctx.finish_summary = _note(a.get("summary", ""), 600)
         return {"result": "finished"}
