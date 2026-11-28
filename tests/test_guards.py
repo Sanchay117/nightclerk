@@ -155,3 +155,29 @@ def test_a_canary_in_every_reader_field_never_reaches_the_clerk(sandbox, tmp_pat
     # The digest, written for a person, does show what the sender wrote, clearly labelled.
     digest = Path(r["digest"]).read_text()
     assert "untrusted" in digest and "CANARY-SUMMARY" in digest
+
+
+# ---- kill signals and critical sections -------------------------------------
+def test_a_kill_signal_waits_for_a_trace_line_to_finish(tmp_path):
+    import signal
+
+    from nightclerk import interrupt
+    from nightclerk.interrupt import Killed, critical
+    from nightclerk.trace import verify
+
+    interrupt.reset()
+    old = signal.signal(signal.SIGTERM, interrupt.on_sigterm)
+    try:
+        trace = Trace(tmp_path / "t.jsonl", "run-test")
+        with pytest.raises(Killed):
+            with critical():
+                signal.raise_signal(signal.SIGTERM)  # arrives mid-write
+                trace.emit("still_written")           # must complete
+                written = True
+        assert written
+        assert verify(tmp_path / "t.jsonl").ok
+        with pytest.raises(Killed):
+            signal.raise_signal(signal.SIGTERM)  # outside a critical section: immediate
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        interrupt.reset()

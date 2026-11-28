@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import digest as digest_mod
-from . import killswitch
+from . import interrupt, killswitch
 from .bank.client import BankClient, BankError
 from .clerk import run_clerk
 from .config import Paths, Policy, bank_url, sandbox_secrets, smtp_addr
@@ -178,10 +178,8 @@ class Runner:
         store = paths.var / "store"
         store.mkdir(exist_ok=True)
 
-        def on_term(signum, frame):
-            raise Killed(f"signal {signum}")
-
-        old = signal.signal(signal.SIGTERM, on_term)
+        interrupt.reset()
+        old = signal.signal(signal.SIGTERM, interrupt.on_sigterm)
         secrets = sandbox_secrets()
         ledger = Ledger(paths.ledger_db)
         bank = BankClient(bank_url(), secrets.agent)

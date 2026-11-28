@@ -22,6 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
+from .interrupt import Killed  # noqa: F401  (re-exported)
 from .trace import Trace, canonical
 
 DEFAULT_MODEL = "claude-opus-5-5"
@@ -33,10 +34,6 @@ PRICES: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {
     "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.50"), Decimal("0.125"), Decimal("0.01")),
 }
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-
-
-class Killed(Exception):
-    """The kill switch is engaged."""
 
 
 class BudgetExceeded(Exception):

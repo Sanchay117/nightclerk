@@ -110,8 +110,8 @@ def run_clerk(ctx: RunContext, llm: LLM) -> dict:
         for i, b in enumerate(uses):
             try:
                 text, is_err = tools.run(b["name"], b.get("input") or {}, b["id"])
-            except Killed:
-                for later in uses[i:]:
+            except Killed as e:
+                for later in uses[i + 1 if getattr(e, "tool_started", False) else i:]:
                     ctx.trace.emit("tool_cancelled", tool=later["name"], tool_use_id=later["id"], input=later.get("input"),
                                    reason="kill switch")
                 raise

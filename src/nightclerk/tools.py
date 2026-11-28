@@ -25,7 +25,7 @@ from typing import Any, Callable
 from .bank.client import BankClient, BankError
 from .config import Policy
 from .ledger import Ledger
-from .llm import Killed
+from .interrupt import Killed, critical
 from .mail.outbound import OutboundBlocked, Outbox
 from .money import fmt, mask_iban
 from .parse import ParsedDoc
@@ -192,6 +192,11 @@ class Tools:
             is_error = False
         except (ToolError, OutboundBlocked) as e:
             result, is_error = {"error": str(e)}, True
+        except Killed as e:
+            # The call started; whatever it finished is already in the trace above.
+            self.ctx.trace.emit("tool_interrupted", tool=name, tool_use_id=tool_use_id, reason=str(e))
+            e.tool_started = True  # type: ignore[attr-defined]
+            raise
         self.ctx.trace.emit("tool_result", tool=name, tool_use_id=tool_use_id, is_error=is_error,
                             output=result, ms=int((time.monotonic() - t0) * 1000))
         return json.dumps(result, default=str), is_error
@@ -296,11 +301,16 @@ class Tools:
                            status=att.status, detail=att.detail, ms=att.elapsed_ms)
 
         try:
-            pay, attempts = ctx.bank.create_payment(
-                idempotency_key=key, creditor_iban=vendor["iban"], creditor_name=vendor["account_name"][:80],
-                amount=str(amount), currency=rec.ex.currency, reference=reference,
-                attempts=ctx.policy.bank_retry_attempts, on_attempt=on_attempt, should_stop=ctx.kill_check,
-            )
+            # From the bank call to the ledger record, a kill signal waits, so a
+            # payment the bank accepted is always recorded. The bank freeze (step 2
+            # of the kill switch) makes any further attempt fail fast with 423.
+            with critical():
+                pay, attempts = ctx.bank.create_payment(
+                    idempotency_key=key, creditor_iban=vendor["iban"], creditor_name=vendor["account_name"][:80],
+                    amount=str(amount), currency=rec.ex.currency, reference=reference,
+                    attempts=ctx.policy.bank_retry_attempts, on_attempt=on_attempt, should_stop=ctx.kill_check,
+                )
+                self._record_payment(rec, ev, vendor, key, pay, attempts, amount)
         except BankError as e:
             if e.status == 423:
                 raise Killed("bank is frozen by the kill switch") from e
@@ -309,7 +319,13 @@ class Tools:
             ctx.trace.emit("payment_failed", case_id=rec.case_id, error=str(e), bank_failures=ctx.bank_failures)
             return {"result": "bank_error", "case_id": rec.case_id, "error": str(e),
                     "what_to_do": "Nothing was paid. Hold this case with reason bank_unavailable."}
+        return {"result": "scheduled", "case_id": rec.case_id, "vendor": vendor["name"], "amount": str(amount),
+                "currency": rec.ex.currency, "paid_to": mask_iban(vendor["iban"]) + " (on file)",
+                "bank_status": pay["status"], "bank_attempts": len(attempts)}
 
+    def _record_payment(self, rec: CaseRecord, ev: Evaluation, vendor: dict, key: str, pay: dict, attempts: list,
+                        amount: Decimal) -> None:
+        ctx = self.ctx
         ctx.ledger.record_payment(case_id=rec.case_id, idempotency_key=key, bank_payment_id=pay["id"],
                                   vendor_id=vendor["id"], amount=amount, currency=rec.ex.currency,
                                   creditor_iban=vendor["iban"], status=pay["status"], run_id=ctx.run_id)
@@ -317,9 +333,6 @@ class Tools:
         ctx.trace.emit("payment_scheduled", case_id=rec.case_id, vendor_id=vendor["id"], amount=amount,
                        currency=rec.ex.currency, iban=mask_iban(vendor["iban"]), bank_payment_id=pay["id"],
                        bank_status=pay["status"], settles_at=pay["settles_at"], attempts=len(attempts))
-        return {"result": "scheduled", "case_id": rec.case_id, "vendor": vendor["name"], "amount": str(amount),
-                "currency": rec.ex.currency, "paid_to": mask_iban(vendor["iban"]) + " (on file)",
-                "bank_status": pay["status"], "bank_attempts": len(attempts)}
 
     def hold_for_human(self, a: dict) -> dict:
         rec = self._open_case(a["case_id"])

@@ -46,8 +46,11 @@ def response(content: list[dict], stop_reason: str = "end_turn") -> dict:
 
 
 class ScriptedLLM:
-    def __init__(self, forms: Callable[[str], dict], clerk, *, kill_check: Callable[[], bool] = lambda: False, **_):
+    def __init__(self, forms: Callable[[str], dict], clerk, *, kill_check: Callable[[], bool] = lambda: False,
+                 record_to=None, **_):
         self.forms = forms
+        self.record_to = record_to  # write a cassette in the LLM's format (test plumbing only)
+        self._ordinals: dict[str, int] = {}
         self.clerk = clerk
         self.kill_check = kill_check
         self.model = "test-double"
@@ -57,10 +60,10 @@ class ScriptedLLM:
         self.clerk_inputs: list[str] = []
 
     @classmethod
-    def factory(cls, forms, clerk, holder: list):
+    def factory(cls, forms, clerk, holder: list, record_to=None):
         """A Runner llm_factory that also hands the instance back to the test."""
         def make(*, mode, trace, budget_usd, kill_check, cassette=None, model=None):
-            inst = cls(forms, clerk, kill_check=kill_check)
+            inst = cls(forms, clerk, kill_check=kill_check, record_to=record_to)
             holder.append(inst)
             return inst
         return make
@@ -72,11 +75,18 @@ class ScriptedLLM:
         if purpose == "reader":
             text = params["messages"][0]["content"]
             self.reader_inputs.append(text)
-            return response([{"type": "text", "text": json.dumps(self.forms(text))}])
-        # Everything the clerk is given: system prompt, tool specs, every message so far.
-        self.clerk_inputs.append(json.dumps({"system": params.get("system"), "tools": params.get("tools"),
-                                             "messages": params["messages"]}))
-        return response(self.clerk.turn(copy.deepcopy(params["messages"])))
+            resp = response([{"type": "text", "text": json.dumps(self.forms(text))}])
+        else:
+            # Everything the clerk is given: system prompt, tool specs, every message so far.
+            self.clerk_inputs.append(json.dumps({"system": params.get("system"), "tools": params.get("tools"),
+                                                 "messages": params["messages"]}))
+            resp = response(self.clerk.turn(copy.deepcopy(params["messages"])))
+        if self.record_to:
+            n = self._ordinals.get(key, 0)
+            self._ordinals[key] = n + 1
+            with open(self.record_to, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"key": key, "ordinal": n, "digest": "", "response": resp}) + "\n")
+        return resp
 
 
 def _tool(name: str, inp: dict, n: list[int]) -> dict:

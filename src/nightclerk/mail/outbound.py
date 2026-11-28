@@ -13,6 +13,7 @@ from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 from datetime import datetime, timezone
 
+from ..interrupt import critical
 from ..trace import Trace
 
 
@@ -69,11 +70,18 @@ class Outbox:
         if case_id:
             msg["X-Nightclerk-Case"] = case_id
         msg.set_content(body + DISCLOSURE.format(company=self.company, phone=self.phone))
-        if not self.dry_run:
-            with smtplib.SMTP(*self.smtp, timeout=10) as s:
-                s.send_message(msg)
-        self.sent += 1
         rec = {"kind": kind, "to": to, "subject": subject, "case_id": case_id, "message_id": msg["Message-ID"], "body": body}
-        self.log.append(rec)
-        self.trace.emit("email_sent", **rec)
+        with critical():  # sent and recorded, or neither
+            if not self.dry_run:
+                s = smtplib.SMTP(*self.smtp, timeout=10)
+                try:
+                    s.send_message(msg)
+                finally:
+                    try:
+                        s.quit()
+                    except (smtplib.SMTPException, OSError):
+                        s.close()
+            self.sent += 1
+            self.log.append(rec)
+            self.trace.emit("email_sent", **rec)
         return rec

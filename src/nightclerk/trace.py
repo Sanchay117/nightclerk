@@ -17,6 +17,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
+from .interrupt import critical
+
 GENESIS = "0" * 64
 
 
@@ -62,7 +64,7 @@ class Trace:
         self._fh = path.open("a", encoding="utf-8")
 
     def emit(self, type: str, **data: Any) -> dict:
-        with self._lock:
+        with critical(), self._lock:
             self._seq += 1
             body = {
                 "seq": self._seq,

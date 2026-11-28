@@ -10,9 +10,12 @@ import json
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+
+from .interrupt import critical
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vendors (
@@ -73,12 +76,18 @@ class Ledger:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
 
+    @contextmanager
+    def _write(self):
+        """A kill signal never lands halfway through a ledger write."""
+        with critical(), self.lock:
+            yield
+
     # ---- master data --------------------------------------------------
     def seed(self, data_dir: Path) -> dict:
         vendors = json.loads((data_dir / "vendors.json").read_text())["vendors"]
         pos = json.loads((data_dir / "purchase_orders.json").read_text())["purchase_orders"]
         staff = json.loads((data_dir / "staff.json").read_text())["staff"]
-        with self.lock:
+        with self._write():
             for t in ("vendors", "purchase_orders", "staff", "documents", "cases", "payments", "runs"):
                 self.db.execute(f"DELETE FROM {t}")
             for v in vendors:
@@ -143,14 +152,14 @@ class Ledger:
         return r["case_id"] if r else None
 
     def add_document(self, *, sha256: str, source: str, filename: str, stored_path: str, case_id: str, run_id: str) -> None:
-        with self.lock:
+        with self._write():
             self.db.execute(
                 "INSERT OR IGNORE INTO documents VALUES (?,?,?,?,?,?,?)",
                 (sha256, source, filename, now_iso(), stored_path, case_id, run_id),
             )
 
     def create_case(self, case_id: str, doc_sha: str, run_id: str) -> None:
-        with self.lock:
+        with self._write():
             self.db.execute(
                 "INSERT OR IGNORE INTO cases (case_id, doc_sha, run_id, created_at, status) VALUES (?,?,?,?, 'new')",
                 (case_id, doc_sha, run_id, now_iso()),
@@ -161,7 +170,7 @@ class Ledger:
             return
         cols = ", ".join(f"{k}=?" for k in fields)
         vals = [json.dumps(v, default=str) if k.endswith("_json") else (str(v) if isinstance(v, Decimal) else v) for k, v in fields.items()]
-        with self.lock:
+        with self._write():
             self.db.execute(f"UPDATE cases SET {cols} WHERE case_id=?", (*vals, case_id))
 
     def case(self, case_id: str) -> dict | None:
@@ -202,7 +211,7 @@ class Ledger:
     # ---- payments ----------------------------------------------------
     def record_payment(self, *, case_id: str, idempotency_key: str, bank_payment_id: str | None, vendor_id: str,
                        amount: Decimal, currency: str, creditor_iban: str, status: str, run_id: str) -> None:
-        with self.lock:
+        with self._write():
             self.db.execute(
                 """INSERT INTO payments VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(case_id) DO UPDATE SET bank_payment_id=excluded.bank_payment_id,
@@ -212,7 +221,7 @@ class Ledger:
             )
 
     def set_payment_status(self, case_id: str, status: str) -> None:
-        with self.lock:
+        with self._write():
             self.db.execute("UPDATE payments SET status=?, updated_at=? WHERE case_id=?", (status, now_iso(), case_id))
 
     def payment(self, case_id: str) -> dict | None:
@@ -244,11 +253,11 @@ class Ledger:
 
     # ---- runs --------------------------------------------------------
     def start_run(self, run_id: str) -> None:
-        with self.lock:
+        with self._write():
             self.db.execute("INSERT INTO runs (run_id, started_at, status) VALUES (?,?, 'running')", (run_id, now_iso()))
 
     def end_run(self, run_id: str, status: str, cost_usd: Decimal, summary: str) -> None:
-        with self.lock:
+        with self._write():
             self.db.execute(
                 "UPDATE runs SET ended_at=?, status=?, cost_usd=?, summary=? WHERE run_id=?",
                 (now_iso(), status, str(cost_usd), summary, run_id),
