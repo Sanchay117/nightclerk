@@ -127,6 +127,7 @@ class Policy:
     bank_retry_attempts: int
     reconcile_wait_seconds: int
     allowed_currencies: tuple[str, ...] = field(default_factory=tuple)
+    approval_valid_days: int = 14  # how long a reply code in a PO request stays usable
 
 
 def load_policy(path: Path | None = None) -> Policy:
@@ -152,6 +153,7 @@ def load_policy(path: Path | None = None) -> Policy:
         max_clerk_turns=int(lim["max_clerk_turns"]),
         bank_retry_attempts=int(lim["bank_retry_attempts"]),
         reconcile_wait_seconds=int(lim["reconcile_wait_seconds"]),
+        approval_valid_days=int(lim.get("approval_valid_days", 14)),
     )
 
 

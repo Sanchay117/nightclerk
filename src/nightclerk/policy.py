@@ -19,7 +19,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from .config import Policy
-from .ledger import Ledger, norm_invoice_no
+from .ledger import Ledger, is_reply_po, norm_invoice_no
 from .money import normalize_iban
 from .parse import ParsedDoc
 from .reader import Extraction
@@ -50,6 +50,10 @@ def amounts_in(text: str) -> set[Decimal]:
 
 
 FRAUD_REQUESTS = {"change_bank_details", "pay_new_payee", "send_information_or_credentials", "bypass_approval_or_policy", "keep_secret"}
+# The checks a purchase order settles, and those that depend on the night rather than the
+# document. The office manager may approve by reply only a case failing nothing else.
+PO_CHECKS = {"po_cited", "po_exists", "po_belongs_to_vendor", "po_open", "currency_matches_po", "within_po_remaining"}
+NEXT_RUN_CHECKS = {"within_daily_cap", "payments_not_paused"}
 
 
 def _core(domain: str) -> str:
@@ -209,7 +213,15 @@ def evaluate(
     vendor_id = sender.vendor_id
     vendor = ledger.vendor(vendor_id)
     named = vendor_by_name(ex.vendor_name, ledger)
-    po = ledger.po(ex.po_number) if ex.po_number else None
+    # The office manager's approval by reply is this case's PO. A PO number like it, written in a
+    # document, is treated as unknown: an approval belongs to its own case alone.
+    approved = ledger.approved_po(case_id)
+    if approved is not None:
+        po = approved
+    elif ex.po_number and not is_reply_po(ex.po_number):
+        po = ledger.po(ex.po_number)
+    else:
+        po = None
     inv_norm = norm_invoice_no(ex.invoice_number)
     dup = ledger.duplicate_of(vendor_id, inv_norm, case_id) if (vendor_id and inv_norm) else None
     remaining = ledger.po_remaining(po["po_number"]) if po else Decimal("0")
@@ -227,7 +239,7 @@ def evaluate(
     check("vendor_named_matches_sender", named is None or named == vendor_id)
     check("invoice_number_present", inv_norm is not None)
     check("not_duplicate", dup is None)
-    check("po_cited", ex.po_number is not None)
+    check("po_cited", ex.po_number is not None or approved is not None)
     check("po_exists", po is not None)
     check("po_belongs_to_vendor", po is not None and po["vendor_id"] == vendor_id)
     check("po_open", po is not None and po["status"] == "open")
@@ -273,7 +285,7 @@ def evaluate(
     ev.po_number = po["po_number"] if po else None
     ev.invoice_no_norm = inv_norm
 
-    if not ex.po_number:
+    if not ex.po_number and approved is None:
         po_status = "not_cited"
     elif po is None:
         po_status = "not_found"
@@ -338,4 +350,7 @@ def evaluate(
             "committed_today": str(committed),
         },
     }
+    if approved is not None:  # only then, so every other case file stays exactly as recorded
+        ev.facts["owner_approval"] = {"approved_via": "office_manager_email_reply", "po_number": approved["po_number"],
+                                      "approved_amount": approved["amount"], "approved_currency": approved["currency"]}
     return ev

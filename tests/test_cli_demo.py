@@ -70,3 +70,35 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
         log = Path(env["NIGHTCLERK_VAR"]) / "logs" / "agent.log"
         if log.exists():
             print(log.read_text()[-3000:])
+
+
+def test_demo_with_her_reply_runs_two_nights(sandbox, tmp_path):
+    from nightclerk.cli import _send_reply, owner_reply
+
+    cassette = tmp_path / "test-cassette.jsonl"  # both nights on one tape, as in the committed recording
+
+    def record_a_night() -> None:
+        Runner(sandbox.paths, sandbox.policy, llm_mode="live", cassette=None,
+               llm_factory=ScriptedLLM.factory(by_subject(FORMS), RulesClerk(), [], record_to=cassette)).run()
+
+    sandbox.deliver(INBOX)
+    record_a_night()
+    _send_reply(owner_reply(sandbox.paths, "approve")[0])
+    record_a_night()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NIGHTCLERK_") and k != "ANTHROPIC_API_KEY"}
+    env.update(NIGHTCLERK_VAR=str(tmp_path / "demo-var"), NIGHTCLERK_BANK_URL=f"http://127.0.0.1:{free_port()}",
+               NIGHTCLERK_SMTP_PORT=str(free_port()), NIGHTCLERK_SETTLE_SECONDS="3", ANTHROPIC_API_KEY="")
+    try:
+        r = _cli(env, "demo", "--llm", "replay", "--cassette", str(cassette), "--reply", "approve", timeout=240)
+        out = r.stdout + r.stderr
+        flat = " ".join(out.split())
+        assert r.returncode == 0, out[-3000:]
+        assert "4 paid (£5,908.40), 2 need you, 2 refused as fraud" in flat, out[-3000:]
+        assert "Priya Raman replied APPROVE with the code" in flat and "Night 2." in flat
+        assert "1 paid (£456.00), 0 need you, 0 refused as fraud" in flat, out[-3000:]
+        assert "Approved by your reply: the invoice from Fernbank Cleaning Services Ltd for £456.00" in flat
+        assert flat.count("hash chain intact, ends with run_end") == 2
+        assert _cli(env, "demo", "--reply", "approve", "--kill").returncode != 0  # one or the other
+    finally:
+        _cli(env, "down")

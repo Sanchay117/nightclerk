@@ -27,3 +27,4 @@ llm_budget_usd = "3.00"         # hard stop on model spend per run
 max_clerk_turns = 60
 bank_retry_attempts = 3
 reconcile_wait_seconds = 45     # how long a run waits to see its payments settle
+approval_valid_days = 14        # how long the reply code in a purchase-order request stays usable

@@ -51,8 +51,13 @@ class Outbox:
         self.dry_run = dry_run
         self.log: list[dict] = []
 
-    def send(self, *, kind: str, to: str, subject: str, body: str, case_id: str | None = None) -> dict:
+    def send(self, *, kind: str, to: str, subject: str, body: str, case_id: str | None = None,
+             secret: str | None = None) -> dict:
+        """`secret` (a one-time code) goes in the email itself, and nowhere else: the trace and
+        the run's log of sent mail record the body with it blanked out."""
         to = to.strip().lower()
+        if secret and secret in subject:
+            raise ValueError("a one-time code must not go in a subject line")
         if to not in self.allowed:
             self.trace.emit("guardrail_block", guard="outbound_allowlist", kind=kind, to=to, case_id=case_id)
             raise OutboundBlocked(f"{to} is not a known staff or vendor contact")
@@ -70,7 +75,8 @@ class Outbox:
         if case_id:
             msg["X-Nightclerk-Case"] = case_id
         msg.set_content(body + DISCLOSURE.format(company=self.company, phone=self.phone))
-        rec = {"kind": kind, "to": to, "subject": subject, "case_id": case_id, "message_id": msg["Message-ID"], "body": body}
+        logged = body.replace(secret, "[one-time code, not recorded]") if secret else body
+        rec = {"kind": kind, "to": to, "subject": subject, "case_id": case_id, "message_id": msg["Message-ID"], "body": logged}
         with critical():  # sent and recorded, or neither
             if not self.dry_run:
                 s = smtplib.SMTP(*self.smtp, timeout=10)

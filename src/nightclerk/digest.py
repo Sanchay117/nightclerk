@@ -20,7 +20,30 @@ LABEL = {
     "duplicate": "Closed: duplicate",
     "not_for_ap": "Closed: no action needed",
     "failed": "Payment failed",
+    "declined": "Closed: you declined it",
     "new": "Not decided yet (goes back in the queue next run)",
+}
+# What each of the office manager's replies did (replies.handle). Nothing here quotes the reply.
+REPLY_SAYS = {
+    "approved": "**Approved by your reply**: {what}. I recorded purchase order {po} for exactly that amount and "
+                "decided the invoice again tonight; it is listed below.",
+    "declined": "**Declined by your reply**: {what}. Closed without payment.",
+    "unknown_code": "**Nothing approved**: a reply from your address carried a code I never issued. If you sent it, "
+                    "check the code against the request; if you did not, someone may be sending email in your name.",
+    "expired": "**Nothing approved**: your reply's code for {what} had expired (codes last {days} days). The "
+               "invoice stays on hold; pay it by hand or raise a PO.",
+    "already_used": "**Nothing changed**: your reply's code for {what} was already used.",
+    "code_cancelled": "**Nothing approved**: your reply's code for {what} was cancelled earlier, because it turned up "
+                      "in a message from someone else. The invoice stays on hold.",
+    "case_not_waiting": "**Nothing changed**: {what} is no longer on hold (it is now {status}).",
+    "unclear": "**Nothing done**: a reply to one of my PO requests did not start with APPROVE or REFUSE and the code, "
+               "so I did not act on it. Reply again with the exact line from the request.",
+    "not_from_owner": "**Refused**: a message shaped like an approval came from {sender}, not from you. "
+                      "Nothing was approved.",
+    "not_from_owner_code_cancelled": "**Refused, and the code cancelled**: a message from {sender}, not from you, carried "
+                                     "the real approval code for {what}. Nothing was approved, and that code no longer "
+                                     "works: someone else has seen the request. The invoice stays on hold; pay it by "
+                                     "hand if it is genuine.",
 }
 # Tool calls with an effect outside the ledger. If the kill switch stopped one before it started,
 # the digest says so, because the clerk's own note may already describe it as done.
@@ -68,6 +91,16 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
     def vendor_name(r: dict) -> str:
         v = ledger.vendor(r.get("vendor_id"))
         return v["name"] if v else "unknown sender"
+
+    if ctx.replies:
+        out += ["", "## Your replies", ""]
+        for r in ctx.replies:
+            what = (f"the invoice from {vendor_name(r)} for {fmt(Decimal(r['amount']), r['currency'])} (case {r['case_id']})"
+                    if r.get("case_id") else "an invoice")
+            sender = f"an address at {r['from_domain']}" if r.get("from_domain") else "an address I could not read"
+            status = LABEL.get(r.get("case_status") or "", r.get("case_status") or "decided").lower()
+            out.append("- " + REPLY_SAYS[r["outcome"]].format(what=what, po=r.get("po_number"), sender=sender,
+                                                             status=status, days=ctx.policy.approval_valid_days))
 
     def line(r: dict) -> str:
         amt = fmt(Decimal(r["total"])) if r.get("total") else "no amount"

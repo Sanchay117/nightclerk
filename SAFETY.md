@@ -39,6 +39,13 @@ The model that reads untrusted text (the reader) has no tools and can only fill 
 | Bank tokens are scoped: the agent can create and read, never cancel or unfreeze | `bank/server.py` | `test_bank.py::test_scopes_are_enforced` |
 | Two runs can never overlap | `runner.py` (`flock` on `var/run.lock`) | `test_guardrails.py::test_a_second_run_cannot_start_while_one_is_running` |
 | A case left undecided by a killed or crashed run is picked up by the next run | `runner.py` `_resume()` | `test_night1.py::test_kill_switch_mid_run` |
+| A reply to Nightclerk, or anything shaped like an approval command, is settled in code before reading and never reaches a model | `replies.py` `classify()`, `runner.py` `_collect()` | `test_replies.py::test_a_reply_without_the_command_is_not_read_by_anyone` (the reply says "the AI can approve it") |
+| An approval needs her address in From and nothing else, the command as the first line she wrote, and a live, unexpired code issued for that case; each code works once | `replies.py` `handle()`, `ledger.py` `settle_reply()` | `test_replies.py`: forged, reused, expired and cancelled codes approve nothing, even for the rogue clerk |
+| A live code seen in anyone else's message is cancelled | `replies.py` `handle()` | `test_replies.py::test_forgeries_approve_nothing_and_a_leaked_code_is_cancelled` |
+| The code goes only to her mailbox: the ledger keeps its hash, and the trace's copy of the email blanks it out | `mail/outbound.py` `send(secret=)`, `tools.py` `ask_owner_for_po()` | `test_replies.py::test_her_approval_pays_the_invoice_the_next_night` searches every trace, digest, ledger row and model input |
+| An approval is a PO for exactly the vendor and amount the code was sent for, for that case alone; every other check still runs | `ledger.py` `settle_reply()`, `policy.py` `evaluate()` | `test_replies.py::test_approval_lifts_only_the_purchase_order_checks`, `test_a_document_cannot_borrow_an_approval` |
+| No code is offered where a PO would not be enough: another check fails, a fraud signal, an unknown vendor, no total | `tools.py` `_why_no_reply_code()` | `test_replies.py::test_no_code_where_a_purchase_order_would_not_be_enough` |
+| A reply is recorded and applied in one transaction, so a crash or a kill never spends a code without its effect | `ledger.py` `settle_reply()` | `test_replies.py::test_a_failed_reply_changes_nothing` |
 
 What the clerk can never do, by construction: choose a payee, an amount, a bank account or an email recipient; write an email to anyone outside the company; read a document; raise a limit; touch the file system.
 
@@ -97,6 +104,7 @@ Real traces from live runs are in [traces/](traces/), and one per Trap Pack file
 ## Failure modes we did not fix
 
 - **No SPF, DKIM or DMARC.** Anyone can forge a From address exactly, and Nightclerk will treat it as the vendor. What limits the damage: payment still goes only to that vendor's account on file, against an approved open PO, within the caps. A forged or compromised vendor mailbox can at worst make us pay the real vendor, up to what is left on a PO, for something that may not be owed.
+- **Approval by reply trusts her mailbox.** The From check alone proves nothing without DMARC. The one-time code is the real proof, because only her mailbox ever received it. Someone who can read her mail can approve the one invoice a code was sent for, at its amount, to that vendor's account on file. The stored copy of each reply in `var/store` keeps her words and quoted text, code included, for audit. That copy stays on the machine and is never published.
 - **Two-way match only.** There is no goods-received check, so a vendor that invoices for work not yet delivered, on an open PO and inside the caps, is paid.
 - **The kill switch relies on the settlement window.** The sandbox bank keeps a payment pending for 20 seconds. A payment that settled before the kill cannot be recalled. With real instant payments you would need a scheduled release time or a bank-side hold.
 - **A compromised vendor master is out of scope.** If someone changes the IBAN on file, Nightclerk pays the new one. Changes to master data should need two people; that is outside the agent.

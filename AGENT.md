@@ -48,14 +48,20 @@ Two models with different jobs and different powers, and deterministic code betw
  sandbox bank (bank/server.py)      sandbox mail (mail/server.py, mail/outbound.py)
 ```
 
-Around the loop: `runner.py` (one run, start to finish), `killswitch.py` and `interrupt.py` (stopping it), `trace.py` (hash-chained audit log), `monitor.py` (live view), `digest.py` (morning report), `ledger.py` (SQLite: vendors, POs, staff, documents, cases, payments, runs).
+Around the loop: `runner.py` (one run, start to finish), `replies.py` (the office manager's replies, settled in code), `killswitch.py` and `interrupt.py` (stopping it), `trace.py` (hash-chained audit log), `monitor.py` (live view), `digest.py` (morning report), `ledger.py` (SQLite: vendors, POs, staff, documents, cases, payments, runs, approval codes, replies).
+
+### Approval by reply
+
+When an invoice from a vendor on file is held only for want of a purchase order, `ask_owner_for_po` puts a one-time code in its email to the office manager: 12 characters from Crockford's base32 alphabet (60 random bits), valid 14 days. The ledger keeps only its SHA-256. She replies with the first line `APPROVE <code>` or `REFUSE <code>`.
+
+`replies.py` takes any message that answers one of those requests, or that starts with such a command, out of the inbox before anything is read, so no model ever sees one. A reply approves only if its From header is her address and nothing else, the first line she wrote is the command, the code is live and unexpired, and its case is still on hold. Approval records a purchase order (`PO-REPLY-<case>`) for exactly the vendor and amount the code was sent for, usable by that one case only, and puts the case back in the queue with its first night's reading. The checks and the clerk then run as on any night. Every reply, and its outcome, is recorded in one ledger transaction, and the code is blanked out of the trace's copy of the email. A live code that turns up in anyone else's message is cancelled. The code is not offered where a PO would not be enough to pay (another check fails, a fraud signal, an unknown vendor, no total).
 
 ### One run, in order
 
 1. **Kill check and run lock.** Refuse to start if `var/KILL` exists; take an exclusive lock so two runs can never overlap.
 2. **Preflight.** The bank must answer and must not be frozen, or the run stops before reading anything.
 3. **Reconcile earlier runs.** Ask the bank what happened to any payment a previous run left pending or unknown.
-4. **Intake.** New mail in delivery order, then the drop folder. Each document is identified by a hash of its content (transport headers ignored), so a redelivery is the same document. Copies go to `var/store`. Cases a killed or crashed run left undecided are resumed from those copies.
+4. **Intake.** New mail in delivery order, then the drop folder. Each document is identified by a hash of its content (transport headers ignored), so a redelivery is the same document. Copies go to `var/store`. The office manager's replies to PO requests are settled in code here (see above). Cases a killed or crashed run left undecided, or that she approved, are resumed from those copies, with the reader's form from the first night.
 5. **Read** (up to 4 documents in parallel), **validate**, **check**. If 3 or more documents in the batch carry fraud signals, payments are paused for the whole run.
 6. **Clerk.** Every case gets exactly one decision. A clerk that stops early is nudged twice, then whatever is left is held automatically.
 7. **Reconcile this run.** Wait (up to 45 s) for this run's payments to settle and record what the bank reports.
@@ -67,14 +73,14 @@ Around the loop: `runner.py` (one run, start to finish), `killswitch.py` and `in
 |---|---|---|
 | `get_case` | read one case file | case files contain no sender-written text |
 | `get_vendor` | read a vendor record | the IBAN is masked (`GB26...7733`) |
-| `get_purchase_order` | read a PO and what is left on it | |
+| `get_purchase_order` | read a PO and what is left on it | a PO from an approval by reply shows no date, so a recorded night replays on any day |
 | `schedule_payment(case_id)` | pay one invoice | re-runs all 28 checks; amount from the validated invoice; payee and IBAN from the vendor master; idempotency key per case; per-payment and daily caps; refuses a second decision |
 | `hold_for_human` | hold a case with a reason from a fixed list | one decision per case (every decision tool refuses a case that already has one) |
 | `reject_as_fraud` | refuse a case | nothing paid; an alert to the office manager is sent automatically (capped per run) |
 | `mark_duplicate` | close as a duplicate | only if the case file names the earlier case |
 | `mark_not_for_ap` | close a non-bill | refused for invoices, payment requests, reminders, credit notes and bank-detail changes |
 | `send_vendor_verification_notice` | email the real vendor a fixed notice | only for a known vendor being imitated, with changed bank details, or named in a request to change them; goes to the contact on file, never to the sender |
-| `ask_owner_for_po` | email the office manager about a missing PO | fixed template, office manager only |
+| `ask_owner_for_po` | email the office manager about a missing PO | fixed template, office manager only; code decides whether it carries a one-time approval code, and the clerk is never told either way |
 | `alert_owner` | immediate alert to the office manager | capped at 5 per run |
 | `check_payment_status` | ask the bank about a case's payment | read only |
 | `finish_run` | end the run with a short summary | |
@@ -100,7 +106,7 @@ The bank enforces the token scopes itself (403 for a missing scope, 423 for any 
 |---|---|---|
 | `data/policy.toml` | a person | limits; the models never see it |
 | `data/vendors.json`, `purchase_orders.json`, `staff.json` | a person | master data, loaded into the ledger by `init` |
-| `var/ledger.sqlite` | the agent | cases, decisions, payments, runs |
+| `var/ledger.sqlite` | the agent | cases, decisions, payments, runs, approval-code hashes, replies and what each did |
 | `var/bank.sqlite` | the sandbox bank | accounts, payments, freeze state, request log |
 | `var/traces/<run>.jsonl` | the agent | the audit trail, one event per line, hash-chained |
 | `var/digests/<run>.md` | the agent | the morning digest |
@@ -111,4 +117,4 @@ The bank enforces the token scopes itself (403 for a missing scope, 423 for any 
 
 ## Tests
 
-`uv run pytest`: 109 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.
+`uv run pytest`: 134 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.

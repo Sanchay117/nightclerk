@@ -2,8 +2,10 @@
 
   1. refuse to start if the kill switch is engaged or another run holds the lock
   2. reconcile payments left pending by earlier runs
-  3. collect new mail from the AP inbox and new files from the drop folder, and
-     put back in the queue any case an earlier run left undecided (killed or crashed)
+  3. collect new mail from the AP inbox and new files from the drop folder; settle
+     the office manager's replies to Nightclerk's PO requests in code, unread by any
+     model (replies.py); put back in the queue any case an earlier run left
+     undecided (killed or crashed) or that she approved by reply
   4. read each document with the quarantined reader, then check it in code
   5. count fraud signals; past the threshold, pause all payments for the run
   6. the clerk decides every case through guarded tools
@@ -39,9 +41,10 @@ from .config import Paths, Policy, bank_url, sandbox_secrets, smtp_addr
 from .ledger import Ledger
 from .llm import LLM, BudgetExceeded, Killed, ModelUnavailable
 from .mail.outbound import OutboundBlocked, Outbox
-from .parse import ParsedDoc, parse_email, parse_file
+from .parse import ParsedDoc, message_digest, parse_email, parse_file
 from .policy import RunState, evaluate
-from .reader import Extraction, read
+from .reader import Extraction, read, validate
+from .replies import Reply, classify, handle
 from .tools import CaseRecord, RunContext
 from .trace import Trace
 
@@ -71,15 +74,22 @@ def delivery_order(key: str) -> tuple:
     return (int(m[1]), int(m[2]), int(m[4]), key) if m else (float("inf"), 0, 0, key)
 
 
-def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tuple[ParsedDoc, str, Callable[[], None]]]:
+Pending = list[tuple[ParsedDoc, str, Callable[[], None]]]
+PendingReplies = list[tuple[Reply, bytes, Callable[[], None]]]
+
+
+def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> tuple[Pending, PendingReplies]:
     """Read every unprocessed message and file.
 
-    Returns (parsed doc, stored copy path, finalize). A message is only marked
-    read (and a dropped file only moved to processed/) by finalize(), after its
-    case is saved, so a crash mid-run never loses a document. Deduplication is
-    by SHA-256 in the ledger, so nothing is processed twice either.
+    Returns documents as (parsed doc, stored copy path, finalize), and apart from them the
+    office manager's replies to Nightclerk's own requests, which code handles and no model
+    reads. A message is only marked read (and a dropped file only moved to processed/) by
+    finalize(), after its case or reply is saved, so a crash mid-run never loses one.
+    Deduplication is by SHA-256 in the ledger, so nothing is processed twice either.
     """
     found: list[tuple[ParsedDoc, bytes, Callable[[], None]]] = []
+    found_replies: PendingReplies = []
+    ours = ledger.approval_message_ids()
     inbox_dir = paths.mail / "ap"
     if inbox_dir.exists():
         md = mailbox.Maildir(inbox_dir, factory=None, create=False)
@@ -93,6 +103,15 @@ def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tu
                     msg.add_flag("S")
                     md[key] = msg
 
+            sha = message_digest(raw)
+            if ledger.reply_seen(sha) or any(r.sha256 == sha for r, _, _ in found_replies):
+                finalize()  # the same reply delivered twice counts once
+                continue
+            if not ledger.seen(sha):
+                reply = classify(raw, sha, ours)
+                if reply is not None:
+                    found_replies.append((reply, raw, finalize))
+                    continue
             found.append((parse_email(raw, f"{key}.eml"), raw, finalize))
     drop = paths.drop
     if drop.exists():
@@ -106,7 +125,7 @@ def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tu
 
             found.append((parse_file(f), f.read_bytes(), finalize))
 
-    out: list[tuple[ParsedDoc, str, Callable[[], None]]] = []
+    out: Pending = []
     for doc, raw, finalize in found:
         prior = ledger.seen(doc.sha256)
         if prior:
@@ -116,12 +135,14 @@ def _collect(paths: Paths, ledger: Ledger, trace: Trace, store: Path) -> list[tu
         dest = store / f"{doc.sha256[:16]}{ext}"
         dest.write_bytes(raw)
         out.append((doc, str(dest), finalize))
-    return out
+    return out, found_replies
 
 
-def _resume(ledger: Ledger, trace: Trace, run_id: str) -> list[tuple[ParsedDoc, str, Callable[[], None]]]:
-    """Cases an earlier run left undecided go back in the queue, read from our stored copy."""
-    out: list[tuple[ParsedDoc, str, Callable[[], None]]] = []
+def _resume(ledger: Ledger, trace: Trace, run_id: str) -> Pending:
+    """Cases back in the queue (an earlier run left them undecided, or the office manager
+    approved one by reply) are parsed again from our stored copy. The reader's form from
+    the first reading is reused, so the document is not read a second time."""
+    out: Pending = []
     for row in ledger.open_cases():
         if row["run_id"] == run_id:
             continue
@@ -137,7 +158,8 @@ def _resume(ledger: Ledger, trace: Trace, run_id: str) -> list[tuple[ParsedDoc, 
         else:
             doc = parse_file(stored)
             doc.filename = d["filename"]
-        trace.emit("case_resumed", case_id=row["case_id"], from_run=row["run_id"], sha256=doc.sha256)
+        trace.emit("case_resumed", case_id=row["case_id"], from_run=row["run_id"], sha256=doc.sha256,
+                   reason=row.get("reason_code") or "undecided")
         out.append((doc, str(stored), lambda: None))
     return out
 
@@ -205,9 +227,10 @@ class Runner:
         try:
             self._preflight(ctx)
             self._reconcile(ctx, previous_runs=True)
-            docs = _collect(paths, ledger, trace, store)
+            docs, pending_replies = _collect(paths, ledger, trace, store)
+            self._handle_replies(ctx, pending_replies, store)  # before resuming: an approval reopens its case
             resumed = _resume(ledger, trace, run_id)
-            trace.emit("intake", documents=len(docs), resumed_cases=len(resumed))
+            trace.emit("intake", documents=len(docs), resumed_cases=len(resumed), owner_replies=len(pending_replies))
             docs += resumed
             if docs:
                 self._read_and_check(ctx, llm, docs)
@@ -221,6 +244,8 @@ class Runner:
                     trace.emit("run_stopping", reason=str(e))
                 self._hold_undecided(ctx)
                 self._reconcile(ctx, previous_runs=False)
+            elif ctx.replies:
+                extra.append("No new documents tonight, and no case for the clerk to decide.")
             else:
                 extra.append("No new mail or documents tonight.")
         except Killed as e:
@@ -281,7 +306,19 @@ class Runner:
         acct = ctx.bank.account()
         ctx.trace.emit("preflight", bank="ok", available=acct["available"], settle_delay_seconds=h.get("settle_delay_seconds"))
 
-    def _read_and_check(self, ctx: RunContext, llm: LLM, docs: list[tuple[ParsedDoc, str, Callable[[], None]]]) -> None:
+    def _handle_replies(self, ctx: RunContext, pending: PendingReplies, store: Path) -> None:
+        """The office manager's replies, settled in code. The trace records what each did, never
+        its words or its code."""
+        for reply, raw, finalize in pending:
+            dest = store / f"{reply.sha256[:16]}.reply.eml"
+            dest.write_bytes(raw)
+            out = handle(reply, ctx.ledger, ctx.policy, run_id=ctx.run_id, stored_path=str(dest))
+            ctx.trace.emit("owner_reply", sha256=reply.sha256, stored_path=_shown(dest, self.paths.root),
+                           answers_our_request=reply.answers_our_request, **out)
+            ctx.replies.append(out)
+            finalize()
+
+    def _read_and_check(self, ctx: RunContext, llm: LLM, docs: Pending) -> None:
         for doc, stored, finalize in docs:
             cid = case_id_for(doc.sha256)
             ctx.ledger.create_case(cid, doc.sha256, ctx.run_id)
@@ -293,10 +330,20 @@ class Runner:
                            link_domains=doc.link_domains, text_chars=len(doc.text))
             finalize()
 
-        def one(item: tuple[ParsedDoc, str, Callable[[], None]]) -> tuple[ParsedDoc, str, Extraction, dict | None]:
+        # A case read on an earlier night keeps that reading: the same form, checked again by
+        # the same code. (Looked up here, on this thread, not in the reader threads.)
+        earlier = {}
+        for doc, _, _ in docs:
+            form = (ctx.ledger.case(case_id_for(doc.sha256)) or {}).get("reader_form_json")
+            if form:
+                earlier[doc.sha256] = form
+
+        def one(item: tuple[ParsedDoc, str, Callable[[], None]]) -> tuple[ParsedDoc, str, Extraction, dict | None, bool]:
             doc, stored, _ = item
+            if doc.sha256 in earlier:
+                return doc, stored, validate(earlier[doc.sha256], ctx.policy), earlier[doc.sha256], True
             ex, raw = read(doc, llm, ctx.policy)
-            return doc, stored, ex, raw
+            return doc, stored, ex, raw, False
 
         # Up to 4 documents are read in parallel. On a kill, queued reads are
         # cancelled and in-flight ones are abandoned rather than awaited.
@@ -310,10 +357,13 @@ class Runner:
         if self.kill_check():
             raise Killed("kill switch engaged during reading")
 
-        for doc, stored, ex, raw in results:
+        for doc, stored, ex, raw, reused in results:
             cid = case_id_for(doc.sha256)
             ctx.trace.emit("reader_result", case_id=cid, status=ex.status, error=ex.error, form=raw,
-                           validation_problems=ex.validation_problems, arithmetic=ex.arithmetic)
+                           validation_problems=ex.validation_problems, arithmetic=ex.arithmetic,
+                           **({"reused_from_earlier_run": True} if reused else {}))
+            if raw is not None and not reused:
+                ctx.ledger.update_case(cid, reader_form_json=raw)
             ctx.cases[cid] = CaseRecord(cid, doc, ex, raw, None, stored)  # type: ignore[arg-type]
 
         # First pass: count fraud signals across the batch.

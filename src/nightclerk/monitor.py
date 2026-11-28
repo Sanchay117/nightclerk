@@ -29,7 +29,18 @@ def describe(ev: dict) -> str:
     if t == "preflight":
         return f"preflight: bank {d.get('bank')}" + (f", available {d.get('available')}" if d.get("available") else "")
     if t == "intake":
-        return f"intake: {d['documents']} new document(s)"
+        more = [f"{d['resumed_cases']} back in the queue"] if d.get("resumed_cases") else []
+        more += [f"{d['owner_replies']} reply(s) from the office manager settled in code"] if d.get("owner_replies") else []
+        return f"intake: {d['documents']} new document(s)" + (f", {', '.join(more)}" if more else "")
+    if t == "owner_reply":
+        who = "the office manager" if d.get("from_owner") else f"NOT the office manager ({d.get('from_domain') or '?'})"
+        what = {"approved": f"APPROVED {d.get('case_id')}, purchase order {d.get('po_number')} recorded",
+                "declined": f"DECLINED {d.get('case_id')}"}.get(d["outcome"], f"nothing approved ({d['outcome'].replace('_', ' ')})")
+        return f"reply from {who}: {what}"
+    if t == "approval_code_issued":
+        return f"{d['case_id']}: one-time approval code sent to the office manager ({d['amount']} {d['currency']})"
+    if t == "case_resumed":
+        return f"{d['case_id']} back in the queue ({str(d.get('reason') or '').replace('_', ' ')})"
     if t == "document":
         h = d.get("headers") or {}
         who = h.get("from_addr") or d.get("filename")
@@ -45,7 +56,8 @@ def describe(ev: dict) -> str:
         return f"model call ({d.get('purpose')}): {d.get('stop_reason')}, {cost}"
     if t == "reader_result":
         form = d.get("form") or {}
-        return f"{d['case_id']} read as {form.get('doc_kind', '?')} ({d['status']})"
+        again = ", the reading from its first night" if d.get("reused_from_earlier_run") else ""
+        return f"{d['case_id']} read as {form.get('doc_kind', '?')} ({d['status']}{again})"
     if t == "checks":
         f = d.get("failed") or []
         return f"{d['case_id']} checks: {'PAYABLE' if d['payable'] else str(len(f)) + ' failed'}" + (
@@ -146,7 +158,7 @@ def render(events: list[dict], paths: Paths, budget: Decimal, bank_live: dict | 
         pay = "" if c["payable"] is None else ("[green]payable[/]" if c["payable"] else "[yellow]not payable[/]")
         dec = c["decision"]
         style = {"scheduled": "green", "paid": "green", "rejected": "red", "held": "yellow", "awaiting_po": "yellow",
-                 "awaiting_verification": "yellow", "duplicate": "dim", "not_for_ap": "dim"}.get(dec, "")
+                 "awaiting_verification": "yellow", "duplicate": "dim", "not_for_ap": "dim", "declined": "dim"}.get(dec, "")
         cases.add_row(cid, str(c["from"])[:38], c["kind"], pay, c["fraud"][:40], f"[{style}]{dec}[/]" if style else dec)
 
     pays = Table(expand=True, title="payments at the bank", title_style="bold")
@@ -159,8 +171,9 @@ def render(events: list[dict], paths: Paths, budget: Decimal, bank_live: dict | 
     recent = Text()
     for ev in events[-14:]:
         line = describe(ev)
-        style = "red" if ev["type"] in ("guardrail_block", "killed", "tool_cancelled") else (
-            "green" if ev["type"] == "payment_scheduled" else ("bold" if ev["type"] == "decision" else ""))
+        refused_reply = ev["type"] == "owner_reply" and ev["data"].get("outcome") not in ("approved", "declined")
+        style = "red" if ev["type"] in ("guardrail_block", "killed", "tool_cancelled") or refused_reply else (
+            "green" if ev["type"] == "payment_scheduled" else ("bold" if ev["type"] in ("decision", "owner_reply") else ""))
         recent.append(f"{ev['t']:>7.1f}s  {line}\n", style=style)
     return Group(head, now, cases, pays, Panel(recent, title="latest events", border_style="dim"))
 

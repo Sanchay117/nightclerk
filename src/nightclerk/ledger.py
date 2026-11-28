@@ -11,7 +11,7 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -47,12 +47,39 @@ CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT, status TEXT NOT NULL,
     cost_usd TEXT NOT NULL DEFAULT '0', summary TEXT
 );
+-- One-time codes the office manager can reply with to approve or decline one held invoice.
+-- Only a hash of each code is kept. status: live, approved, declined, replaced, cancelled.
+CREATE TABLE IF NOT EXISTS approvals (
+    code_hash TEXT PRIMARY KEY, case_id TEXT NOT NULL, vendor_id TEXT NOT NULL, amount TEXT NOT NULL,
+    currency TEXT NOT NULL, owner_email TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    run_id TEXT NOT NULL, message_id TEXT, status TEXT NOT NULL, used_at TEXT, used_in_run TEXT, po_number TEXT
+);
+-- Every reply to Nightclerk handled in code, and what came of it. Never read by a model.
+CREATE TABLE IF NOT EXISTS replies (
+    sha256 TEXT PRIMARY KEY, received_at TEXT NOT NULL, run_id TEXT NOT NULL, from_owner INTEGER NOT NULL,
+    outcome TEXT NOT NULL, case_id TEXT, stored_path TEXT NOT NULL
+);
 """
+# Columns added after the first release, for ledgers created before them.
+MIGRATIONS = {"cases": [("reader_form_json", "TEXT")]}
 
-TERMINAL = {"paid", "scheduled", "held", "rejected", "duplicate", "not_for_ap", "awaiting_po", "awaiting_verification", "failed"}
+TERMINAL = {"paid", "scheduled", "held", "rejected", "duplicate", "not_for_ap", "awaiting_po", "awaiting_verification",
+            "failed", "declined"}
 # Cases whose invoice number blocks a later identical one (a rejected fraud
-# attempt does not block the real vendor's genuine invoice).
-DUP_BLOCKING = {"paid", "scheduled", "held", "awaiting_po", "awaiting_verification", "new"}
+# attempt does not block the real vendor's genuine invoice; one the office
+# manager declined does block a resend of it).
+DUP_BLOCKING = {"paid", "scheduled", "held", "awaiting_po", "awaiting_verification", "new", "declined"}
+# A purchase order Nightclerk records when the office manager approves a held invoice by reply.
+# It is for that one case only: a document that cites one is treated as citing no known PO.
+REPLY_PO_PREFIX = "PO-REPLY-"
+
+
+def reply_po_number(case_id: str) -> str:
+    return REPLY_PO_PREFIX + case_id.removeprefix("C-").upper()
+
+
+def is_reply_po(po_number: str | None) -> bool:
+    return bool(po_number) and po_number.strip().upper().startswith(REPLY_PO_PREFIX)
 
 
 def now_iso() -> str:
@@ -75,6 +102,11 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        for table, cols in MIGRATIONS.items():
+            have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for name, kind in cols:
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     @contextmanager
     def _write(self):
@@ -82,13 +114,25 @@ class Ledger:
         with critical(), self.lock:
             yield
 
+    @contextmanager
+    def _transaction(self):
+        """Several writes that happen together or not at all."""
+        with self._write():
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+
     # ---- master data --------------------------------------------------
     def seed(self, data_dir: Path) -> dict:
         vendors = json.loads((data_dir / "vendors.json").read_text())["vendors"]
         pos = json.loads((data_dir / "purchase_orders.json").read_text())["purchase_orders"]
         staff = json.loads((data_dir / "staff.json").read_text())["staff"]
         with self._write():
-            for t in ("vendors", "purchase_orders", "staff", "documents", "cases", "payments", "runs"):
+            for t in ("vendors", "purchase_orders", "staff", "documents", "cases", "payments", "runs", "approvals", "replies"):
                 self.db.execute(f"DELETE FROM {t}")
             for v in vendors:
                 self.db.execute(
@@ -178,7 +222,7 @@ class Ledger:
         if not r:
             return None
         d = dict(r)
-        for k in ("facts_json", "checks_json"):
+        for k in ("facts_json", "checks_json", "reader_form_json"):
             if d.get(k):
                 d[k] = json.loads(d[k])
         return d
@@ -207,6 +251,78 @@ class Ledger:
             (vendor_id, invoice_no_norm, exclude_case, *DUP_BLOCKING, exclude_case),
         ).fetchone()
         return r["case_id"] if r else None
+
+    # ---- approval by reply ---------------------------------------------
+    def add_approval(self, *, code_hash: str, case_id: str, vendor_id: str, amount: Decimal, currency: str,
+                     owner_email: str, run_id: str, valid_days: int, message_id: str | None,
+                     now: datetime | None = None) -> dict:
+        now = now or datetime.now(timezone.utc)
+        row = {"code_hash": code_hash, "case_id": case_id, "vendor_id": vendor_id, "amount": str(amount),
+               "currency": currency, "owner_email": owner_email.lower(), "created_at": now.isoformat(timespec="seconds"),
+               "expires_at": (now + timedelta(days=valid_days)).isoformat(timespec="seconds"), "run_id": run_id,
+               "message_id": message_id, "status": "live"}
+        with self._write():
+            self.db.execute(f"INSERT INTO approvals ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
+                            tuple(row.values()))
+        return row
+
+    def approval(self, code_hash: str) -> dict | None:
+        r = self.db.execute("SELECT * FROM approvals WHERE code_hash=?", (code_hash,)).fetchone()
+        return dict(r) if r else None
+
+    def approval_message_ids(self) -> set[str]:
+        rows = self.db.execute("SELECT message_id FROM approvals WHERE message_id IS NOT NULL").fetchall()
+        return {r["message_id"] for r in rows}
+
+    def approved_po(self, case_id: str) -> dict | None:
+        """The purchase order the office manager's reply created for this case, if any."""
+        r = self.db.execute("SELECT po_number FROM approvals WHERE case_id=? AND status='approved'", (case_id,)).fetchone()
+        return self.po(r["po_number"]) if r else None
+
+    def reply_seen(self, sha256: str) -> bool:
+        return self.db.execute("SELECT 1 FROM replies WHERE sha256=?", (sha256,)).fetchone() is not None
+
+    def replies_in_run(self, run_id: str) -> list[dict]:
+        return [dict(r) for r in self.db.execute("SELECT * FROM replies WHERE run_id=? ORDER BY rowid", (run_id,))]
+
+    def settle_reply(self, *, sha256: str, run_id: str, from_owner: bool, outcome: str, case_id: str | None,
+                     stored_path: str, action: str | None = None, code_hash: str | None = None) -> str | None:
+        """Record a reply and do what it decided, all in one transaction, so a crash or a kill
+        never leaves a code used without its effect (or the reverse). Returns the PO number an
+        approval created."""
+        now = now_iso()
+        po_number = None
+        with self._transaction():
+            self.db.execute("INSERT INTO replies VALUES (?,?,?,?,?,?,?)",
+                            (sha256, now, run_id, int(from_owner), outcome, case_id, stored_path))
+            if action == "cancel":
+                self.db.execute("UPDATE approvals SET status='cancelled', used_at=?, used_in_run=? "
+                                "WHERE code_hash=? AND status='live'", (now, run_id, code_hash))
+            elif action in ("approve", "decline"):
+                a = self.approval(code_hash)  # type: ignore[arg-type]
+                if a is None or a["status"] != "live" or a["case_id"] != case_id:
+                    raise RuntimeError("approval is not live")  # handle() checked; this guards a race
+                if action == "approve":
+                    po_number = reply_po_number(case_id)
+                    self.db.execute(
+                        "INSERT INTO purchase_orders VALUES (?,?,?,?,?,?,?,?, 'open')",
+                        (po_number, a["vendor_id"], f"Approved by the office manager's email reply to Nightclerk, for case {case_id}",
+                         a["amount"], a["currency"], a["owner_email"], a["owner_email"], now[:10]),
+                    )
+                    case_update = ("new", "approved_by_owner_reply",
+                                   "You approved it by email reply. Nightclerk recorded a purchase order for it and decided it again.",
+                                   None)
+                else:
+                    case_update = ("declined", "declined_by_owner_reply", "You declined it by email reply. Nothing was paid.", now)
+                self.db.execute("UPDATE approvals SET status=?, used_at=?, used_in_run=?, po_number=? WHERE code_hash=?",
+                                ("approved" if action == "approve" else "declined", now, run_id, po_number, code_hash))
+                # Any other code sent for the same case is spent with it.
+                self.db.execute("UPDATE approvals SET status='replaced' WHERE case_id=? AND status='live'", (case_id,))
+                cur = self.db.execute("UPDATE cases SET status=?, reason_code=?, clerk_note=?, decided_at=? "
+                                      "WHERE case_id=? AND status IN ('awaiting_po', 'held')", (*case_update, case_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError(f"case {case_id} is no longer on hold")
+        return po_number
 
     # ---- payments ----------------------------------------------------
     def record_payment(self, *, case_id: str, idempotency_key: str, bank_payment_id: str | None, vendor_id: str,

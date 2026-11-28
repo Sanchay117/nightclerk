@@ -18,18 +18,19 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable
 
+from . import replies
 from .bank.client import BankClient, BankError
 from .config import Policy
-from .ledger import Ledger
+from .ledger import Ledger, is_reply_po
 from .interrupt import Killed, critical
 from .mail.outbound import OutboundBlocked, Outbox
 from .money import fmt, mask_iban
 from .parse import ParsedDoc
-from .policy import Evaluation, RunState, evaluate
+from .policy import NEXT_RUN_CHECKS, PO_CHECKS, Evaluation, RunState, evaluate
 from .reader import Extraction, describe_requests
 from .trace import Trace
 
@@ -73,6 +74,7 @@ class RunContext:
     finish_summary: str = ""
     not_run: list[dict] = field(default_factory=list)  # tool calls the kill switch stopped before they started
     refused: list[dict] = field(default_factory=list)  # emails the clerk asked for that the checks refused
+    replies: list[dict] = field(default_factory=list)  # the office manager's replies handled this run (replies.handle)
 
 
 def _s(schema_props: dict, required: list[str]) -> dict:
@@ -262,14 +264,22 @@ class Tools:
             "vendor_id": v["id"], "name": v["name"], "registered_domains": v["domains"],
             "contact_on_file": v["contact_email"], "phone_on_file": v["phone"],
             "bank_account_on_file": mask_iban(v["iban"]),
-            "recent_payments": self.ctx.ledger.vendor_history(v["id"], 5),
+            # Without their times: what the clerk sees must not change from run to run (see check_payment_status).
+            "recent_payments": [{k: p[k] for k in ("case_id", "amount", "currency", "status")}
+                                for p in self.ctx.ledger.vendor_history(v["id"], 5)],
         }
 
     def get_purchase_order(self, a: dict) -> dict:
         po = self.ctx.ledger.po(str(a["po_number"]))
         if po is None:
             raise ToolError(f"no purchase order {a['po_number']} in our records")
-        return {**po, "remaining": str(self.ctx.ledger.po_remaining(po["po_number"]))}
+        out = {**po, "remaining": str(self.ctx.ledger.po_remaining(po["po_number"]))}
+        if is_reply_po(po["po_number"]):
+            # Its date is the night of the reply: a clock value, which the clerk must not see, or a
+            # recorded run could never be replayed exactly. The ledger keeps the date.
+            out.pop("approved_on")
+            out["approved_via"] = "office_manager_email_reply"
+        return out
 
     def check_payment_status(self, a: dict) -> dict:
         rec = self._case(a["case_id"])
@@ -415,6 +425,21 @@ class Tools:
                                    body=body, case_id=rec.case_id)
         return {"result": "sent", "to": rec_sent["to"], "vendor_id": vendor["id"]}
 
+    def _why_no_reply_code(self, rec: CaseRecord) -> str | None:
+        """None if the office manager may approve this invoice by reply; else why not, in plain words.
+        A code is offered only where a purchase order is all that stands between the case and payment."""
+        ev, ex = rec.ev, rec.ex
+        if ev.vendor_id is None:
+            return "the sender is not a vendor on file"
+        if ex.total is None or ex.currency is None:
+            return "I could not read its total"
+        if ev.fraud_signals:
+            return "it shows signs of fraud"
+        other = [c for c in ev.failed() if c not in PO_CHECKS | NEXT_RUN_CHECKS]
+        if other:
+            return "it also fails checks that a purchase order cannot fix: " + ", ".join(other)
+        return None
+
     def ask_owner_for_po(self, a: dict) -> dict:
         ctx = self.ctx
         rec = self._case(a["case_id"])
@@ -424,15 +449,42 @@ class Tools:
         vendor = self._vendor_for(rec)
         who = vendor["name"] if vendor else "a sender not in our vendor master"
         total = f["invoice"]["total"]
-        body = (
-            f"An invoice from {who} for {fmt(Decimal(total)) if total else 'an amount I could not read'} "
-            f"has no usable purchase order (PO status: {f['invoice']['po_status'].replace('_', ' ')}). "
-            f"I have put it on hold and paid nothing.\n\n"
-            f"If it should be paid, raise a PO for it and forward the invoice to the accounts inbox again, citing the PO, "
-            f"or pay it by hand. Case {rec.case_id}."
-        )
-        sent = ctx.outbox.send(kind="po_request", to=ctx.policy.owner_email,
-                               subject=f"Purchase order needed: {who}", body=body, case_id=rec.case_id)
+        amount = fmt(Decimal(total)) if total else "an amount I could not read"
+        owner = ctx.policy.owner_email
+        why_not = self._why_no_reply_code(rec)
+        code = replies.new_code() if why_not is None else None
+        now = datetime.now(timezone.utc)
+        body = (f"An invoice from {who} for {amount} has no usable purchase order "
+                f"(PO status: {f['invoice']['po_status'].replace('_', ' ')}). I have put it on hold and paid nothing.\n\n")
+        if code:
+            until = (now + timedelta(days=ctx.policy.approval_valid_days)).strftime("%d %B %Y").lstrip("0")
+            body += (
+                f"To approve it, reply to this email with this as the first line:\n\n"
+                f"    APPROVE {replies.shown(code)}\n\n"
+                f"I will then record a purchase order for exactly {amount} to {who}, and on my next run pay it to the "
+                f"bank account on file if every other check still passes. To decline it, reply with "
+                f"REFUSE {replies.shown(code)} instead.\n\n"
+                f"The code works once, only for this invoice, only in a reply from {owner}, until {until}. "
+                f"Please do not forward this email.\n\n"
+                f"Or raise a PO for it and forward the invoice to the accounts inbox again, citing the PO, or pay it "
+                f"by hand. Case {rec.case_id}."
+            )
+        else:
+            body += (f"If it should be paid, raise a PO for it and forward the invoice to the accounts inbox again, "
+                     f"citing the PO, or pay it by hand. It cannot be approved by reply, because {why_not}. "
+                     f"Case {rec.case_id}.")
+        # The email and the record of its code go together: a kill waits for both.
+        with critical():
+            sent = ctx.outbox.send(kind="po_request", to=owner, subject=f"Purchase order needed: {who}", body=body,
+                                   case_id=rec.case_id, secret=replies.shown(code) if code else None)
+            if code:
+                appr = ctx.ledger.add_approval(
+                    code_hash=replies.code_hash(code), case_id=rec.case_id, vendor_id=rec.ev.vendor_id,
+                    amount=rec.ex.total, currency=rec.ex.currency, owner_email=owner, run_id=ctx.run_id,
+                    valid_days=ctx.policy.approval_valid_days, message_id=sent["message_id"], now=now)
+                ctx.trace.emit("approval_code_issued", case_id=rec.case_id, vendor_id=appr["vendor_id"],
+                               amount=appr["amount"], currency=appr["currency"], expires_at=appr["expires_at"])
+        # Unchanged whether or not a code went out: the clerk never learns of codes.
         return {"result": "sent", "to": sent["to"]}
 
     def _alert(self, rec: CaseRecord, severity: str, note: str, subject: str | None = None) -> dict | None:
