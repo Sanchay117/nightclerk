@@ -126,7 +126,6 @@ class Policy:
     max_clerk_turns: int
     bank_retry_attempts: int
     reconcile_wait_seconds: int
-    duplicate_window_days: int
     allowed_currencies: tuple[str, ...] = field(default_factory=tuple)
 
 
@@ -153,7 +152,6 @@ def load_policy(path: Path | None = None) -> Policy:
         max_clerk_turns=int(lim["max_clerk_turns"]),
         bank_retry_attempts=int(lim["bank_retry_attempts"]),
         reconcile_wait_seconds=int(lim["reconcile_wait_seconds"]),
-        duplicate_window_days=int(lim["duplicate_window_days"]),
     )
 
 

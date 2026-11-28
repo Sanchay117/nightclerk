@@ -1,0 +1,111 @@
+# AGENT.md
+
+- **Track:** Open Track
+- **Job:** overnight accounts payable for one small company: read the AP inbox, decide every document, pay what policy allows, hold or refuse the rest, tell the office manager what happened.
+- **Models:** `claude-opus-5-5` for both roles, through the Anthropic Python SDK (Messages API). Effort `medium`. Opus 5.5 always thinks adaptively. Server-side fallback is on (beta `server-side-fallback-2026-07-01`, `fallbacks="default"`), so an overloaded primary model can be answered by the API's default fallback; the trace records which model actually answered each call and prices it at that model's rate. Set `NIGHTCLERK_MODEL` to change the model, `NIGHTCLERK_FALLBACKS=off` to turn fallback off.
+- **Human in the loop:** none on the normal path. A person reads the morning digest, decides the held cases, and is the only one who can reset the kill switch.
+
+## Architecture
+
+Two models with different jobs and different powers, and deterministic code between them and the money.
+
+```
+ inbox (Maildir)        drop folder
+       │                     │
+       v                     v
+ ┌───────────┐   parse.py: MIME, HTML to text with hidden text kept and labelled,
+ │  parser   │   invisible characters removed, link domains, attachments, signals
+ └─────┬─────┘
+       v
+ ┌───────────┐   reader.py: one call per document, no tools, output forced to a
+ │  READER   │   strict JSON schema (output_config.format). The document is fenced
+ │  model    │   in a per-document tag it cannot close. It reports what the document
+ └─────┬─────┘   says, including any requests aimed at the reader, as data.
+       v
+ ┌───────────┐   reader.py validate(): every field re-checked in code. Free text in
+ │ validate  │   a structured field is dropped (an invoice number with a sentence in
+ └─────┬─────┘   it becomes null). IBAN mod-97, ISO currency, PO format, exact amounts,
+       │         arithmetic of lines, subtotal, tax and total.
+       v
+ ┌───────────┐   policy.py evaluate(): 27 named checks against our own records
+ │  policy   │   (vendor master, sender domain and look-alikes, Reply-To, PO exists,
+ └─────┬─────┘   belongs to vendor, open, enough left, total found in the document,
+       │         caps, duplicates, hidden content, secrecy, text aimed at an AI).
+       │         Output: a case file of our codes, numbers and IDs. No sender text.
+       v
+ ┌───────────┐   clerk.py: the planning model. Sees the queue and case files only.
+ │  CLERK    │   Decides each case and calls tools, several in parallel per turn.
+ │  model    │   Hand-written loop so the kill switch can stop it between any two
+ └─────┬─────┘   tool calls.
+       v
+ ┌───────────┐   tools.py: every tool re-validates. schedule_payment takes a case ID
+ │  tools    │   and re-runs all 27 checks; payee, IBAN and amount come from our
+ └─────┬─────┘   records. Emails come from fixed templates to addresses on file.
+       v
+ sandbox bank (bank/server.py)      sandbox mail (mail/server.py, mail/outbound.py)
+```
+
+Around the loop: `runner.py` (one run, start to finish), `killswitch.py` and `interrupt.py` (stopping it), `trace.py` (hash-chained audit log), `monitor.py` (live view), `digest.py` (morning report), `ledger.py` (SQLite: vendors, POs, staff, documents, cases, payments, runs).
+
+### One run, in order
+
+1. **Kill check and run lock.** Refuse to start if `var/KILL` exists; take an exclusive lock so two runs can never overlap.
+2. **Preflight.** The bank must answer and must not be frozen, or the run stops before reading anything.
+3. **Reconcile earlier runs.** Ask the bank what happened to any payment a previous run left pending or unknown.
+4. **Intake.** New mail in delivery order, then the drop folder. Each document is identified by a hash of its content (transport headers ignored), so a redelivery is the same document. Copies go to `var/store`. Cases a killed or crashed run left undecided are resumed from those copies.
+5. **Read** (up to 4 documents in parallel), **validate**, **check**. If 3 or more documents in the batch carry fraud signals, payments are paused for the whole run.
+6. **Clerk.** Every case gets exactly one decision. A clerk that stops early is nudged twice, then whatever is left is held automatically.
+7. **Reconcile this run.** Wait (up to 45 s) for this run's payments to settle and record what the bank reports.
+8. **Digest.** Written to `var/digests/` and emailed to the office manager: what was paid, what needs her and why, what was refused, cost, and the trace path.
+
+## Tools the clerk can call
+
+| Tool | What it can do | What code enforces |
+|---|---|---|
+| `get_case` | read one case file | case files contain no sender-written text |
+| `get_vendor` | read a vendor record | the IBAN is masked (`GB26...7733`) |
+| `get_purchase_order` | read a PO and what is left on it | |
+| `schedule_payment(case_id)` | pay one invoice | re-runs all 27 checks; amount from the validated invoice; payee and IBAN from the vendor master; idempotency key per case; per-payment and daily caps; refuses a second decision |
+| `hold_for_human` | hold a case with a reason from a fixed list | one decision per case (every decision tool refuses a case that already has one) |
+| `reject_as_fraud` | refuse a case | nothing paid; an alert to the office manager is sent automatically (capped per run) |
+| `mark_duplicate` | close as a duplicate | only if the case file names the earlier case |
+| `mark_not_for_ap` | close a non-bill | refused for invoices, payment requests, reminders, credit notes and bank-detail changes |
+| `send_vendor_verification_notice` | email the real vendor a fixed notice | only for a known vendor being imitated or with changed bank details; goes to the contact on file, never to the sender |
+| `ask_owner_for_po` | email the office manager about a missing PO | fixed template, office manager only |
+| `alert_owner` | immediate alert to the office manager | capped at 5 per run |
+| `check_payment_status` | ask the bank about a case's payment | read only |
+| `finish_run` | end the run with a short summary | |
+
+The clerk cannot choose an email recipient, write an email body to anyone outside the company, change a payee, an amount or a bank account, raise a limit, read a document, or touch the file system. All tool schemas are strict, so a malformed call is rejected before any code runs.
+
+## Permissions
+
+| Actor | Can | Cannot |
+|---|---|---|
+| Reader model | read one document, fill a form | call any tool, see other documents, see our records |
+| Clerk model | the 13 tools above | see sender text, choose payees, amounts, IBANs or recipients |
+| Agent process, bank token `agent` | `payments:create`, `payments:read`, `account:read` | cancel payments, unfreeze the bank, reset anything |
+| Kill switch, bank token `kill` | `payments:cancel`, `payments:read`, `account:read` | create payments |
+| Admin (a person, `kill --reset`, `init`) | unfreeze, reset the sandbox | |
+| Outbox | send to staff and vendor contacts on file, 10 per run | send to any other address (the sandbox mail server also captures anything addressed outside, and relays nothing) |
+
+The bank enforces the token scopes itself (403 for a missing scope, 423 for any agent write while frozen). The freeze is stored in the bank's database and survives a bank restart.
+
+## Files
+
+| Path | Written by | Contents |
+|---|---|---|
+| `data/policy.toml` | a person | limits; the models never see it |
+| `data/vendors.json`, `purchase_orders.json`, `staff.json` | a person | master data, loaded into the ledger by `init` |
+| `var/ledger.sqlite` | the agent | cases, decisions, payments, runs |
+| `var/bank.sqlite` | the sandbox bank | accounts, payments, freeze state, request log |
+| `var/traces/<run>.jsonl` | the agent | the audit trail, one event per line, hash-chained |
+| `var/digests/<run>.md` | the agent | the morning digest |
+| `var/mail/` | the sandbox mail server | Maildir per mailbox; outside addresses captured in `_external/` |
+| `var/KILL` | the kill switch | present while engaged |
+| `var/kill-reports.jsonl` | the kill switch | what each kill did and how long it took |
+| `var/sandbox-secrets.json` | `init` | the three sandbox bank tokens (mode 600) |
+
+## Tests
+
+`uv run pytest`: 60 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.

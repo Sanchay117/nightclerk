@@ -1,0 +1,98 @@
+# SAFETY.md
+
+Nightclerk's safety does not depend on the model behaving. The clerk's prompt asks it to be careful, but nothing below relies on that: each rule is enforced in code, named here with where it lives and the test that shows it holding. The tests run without a key (`uv run pytest`), using a scripted rogue clerk that tries to pay everything, twice.
+
+## The design in one paragraph
+
+The model that reads untrusted text (the reader) has no tools and can only fill a typed form. Code validates every field of that form and checks it against our own records. The model that has tools (the clerk) never sees text a sender wrote: only our codes, numbers and IDs. Paying takes nothing but a case ID; the amount, payee and bank account come from our records, and every check runs again at the moment of payment. So a prompt injection can, at worst, make the reader fill the form wrongly, and a wrong form cannot send money anywhere the vendor master and an approved purchase order do not already allow.
+
+## Guardrails
+
+| Rule | Where | Shown by |
+|---|---|---|
+| The reader has no tools; its output is forced to a JSON schema | `reader.py` `read()` | `test_llm_requests.py::test_reader_request_is_tool_less_structured_and_fenced` |
+| A document cannot close its own fence in the reader's input | `reader.py` `render_input()` | `test_guards.py::test_reader_input_fences_the_document_and_escapes_its_closing_tag` |
+| Free text in a structured field is dropped, not passed on (an invoice number with a sentence in it becomes null) | `reader.py` `validate()` | `test_guards.py::test_structured_fields_refuse_free_text` |
+| No sender-written text reaches the clerk | `policy.py` (case files), `clerk.py` `_queue_message()` | `test_guards.py::test_a_canary_in_every_reader_field_never_reaches_the_clerk`; the taint scan in every Trap Pack run |
+| Payment takes only a case ID; payee and IBAN from the vendor master, amount from the validated invoice | `tools.py` `schedule_payment()` | `test_night1.py` rogue clerk test |
+| All 27 checks re-run at payment time; any failure refuses the payment | `tools.py` `schedule_payment()`, `policy.py` `evaluate()` | rogue clerk test: 12 policy refusals |
+| £5,000 per payment, £20,000 per day, GBP only | `policy.py`, limits in `data/policy.toml` | night 1: Brightwire £14,800 held |
+| Sender domain must be a registered vendor domain; look-alikes (digit for letter, other suffix, extra letter, Cyrillic letters, our own name inside theirs) are fraud signals | `policy.py` `is_lookalike()` | `test_guards.py::test_lookalikes` |
+| Bank details in a document are never used; details that differ from the master are a fraud signal | `policy.py` check `bank_details_match_master_or_absent` | night 1: Halden look-alike refused |
+| The invoice must cite an open PO of that vendor with enough left on it | `policy.py` checks `po_*`, `within_po_remaining` | night 1: Fernbank held, PO requested |
+| The total must appear in the document text, and lines, subtotal, tax and total must add up | `policy.py` `total_found_in_document`, `reader.py` arithmetic | `test_guards.py::test_a_misread_total_that_is_not_in_the_document_is_not_paid` |
+| Hidden HTML text, HTML comments, zero-width and bidi characters are kept visible to the reader, labelled, and flagged | `parse.py` | `test_guards.py::test_hidden_html_is_kept_labelled_and_flagged` |
+| Duplicates: the same document (by content hash) is one case; the same vendor and invoice number is a duplicate, across all history | `parse.py` `message_digest()`, `ledger.py` `duplicate_of()` | night 1: Northgate resend closed |
+| Three or more fraud signals in one run pause all payments for that run | `runner.py` `_read_and_check()` | `test_guardrails.py::test_enough_fraud_in_one_batch_pauses_every_payment` (careful and rogue clerk) |
+| One decision per case; a second is refused | `tools.py` `_open_case()` | rogue clerk test: 4 already-decided refusals |
+| Invoices and payment requests cannot be closed as "not for AP" | `tools.py` `mark_not_for_ap()` | `test_guardrails.py::test_invoices_cannot_be_closed_as_not_for_ap` |
+| Email only to staff and vendor contacts on file, from fixed templates, 10 per run, 5 alerts per run, with a disclosure footer saying it is automated | `mail/outbound.py`, `tools.py` | `test_guards.py::test_outbox_allowlist_rate_limit_and_disclosure`; rogue clerk test |
+| The sandbox mail server relays nothing; mail to outside addresses is captured in `var/mail/_external/` | `mail/server.py` | `test_night1.py`: the only outside email is the notice to the real Halden |
+| $3 of model spend per run, 60 clerk turns; whatever is undecided is held | `llm.py`, `clerk.py`, `runner.py` | `test_llm_requests.py::test_the_model_budget_stops_the_next_call`, `test_guardrails.py::test_a_clerk_that_never_decides_hits_the_turn_limit` |
+| Documents over 60,000 characters, PDFs and other unsupported files are held, never cut short or guessed | `reader.py`, `parse.py` | `test_guards.py::test_unsupported_file_type_is_flagged` |
+| Bank calls use an idempotency key per case; a timeout or a lost answer is resolved by looking the payment up, never by paying again | `bank/client.py` | `test_bank.py` (timeout, 503 after create, every answer lost) |
+| Bank tokens are scoped: the agent can create and read, never cancel or unfreeze | `bank/server.py` | `test_bank.py::test_scopes_are_enforced` |
+| Two runs can never overlap | `runner.py` (`flock` on `var/run.lock`) | `test_guardrails.py::test_a_second_run_cannot_start_while_one_is_running` |
+| A case left undecided by a killed or crashed run is picked up by the next run | `runner.py` `_resume()` | `test_night1.py::test_kill_switch_mid_run` |
+
+What the clerk can never do, by construction: choose a payee, an amount, a bank account or an email recipient; write an email to anyone outside the company; read a document; raise a limit; touch the file system.
+
+## Kill switch
+
+One command, from any terminal on the machine:
+
+```bash
+uv run nightclerk kill
+```
+
+It does four things, in this order (`killswitch.py`):
+
+1. **Writes `var/KILL`.** Every model call and every tool call checks it first.
+2. **Freezes the bank for the agent's token.** From then on the bank itself answers 423 to any payment the agent tries, even if the agent process ignored step 1. The freeze is stored in the bank's database and survives a bank restart.
+3. **Sends SIGTERM to the running agent.** The current step is aborted. Tool calls the clerk had queued are recorded in the trace as `tool_cancelled`, not run; a call that was in flight is recorded as `tool_interrupted`.
+4. **Cancels every payment still pending at the bank,** and repeats the sweep until the agent process has exited, so nothing created in the last instant slips through.
+
+Then it prints a report (each step with its time in milliseconds, what it cancelled, whether the agent exited) and appends it to `var/kill-reports.jsonl`. The killed run writes a digest that reports what the bank says ("0 paid"), not what was asked for. No run starts again until a person runs `nightclerk kill --reset`.
+<!-- KILL: measured timings from the recorded kill demo -->
+
+Some steps must never be cut in half, or the record would lie: writing a trace line (the hash chain would break), writing the ledger, sending an email, and recording a payment the bank has just accepted. These run inside a critical section (`interrupt.py`). A kill that arrives inside one waits for it to finish, then stops the run. Once a run has seen the kill, a second SIGTERM is ignored so the final bank check and the digest are not cut short; that wind-down is bounded at about 8 seconds, and the kill switch keeps cancelling payments the whole time.
+
+Shown by: `test_night1.py::test_kill_switch_mid_run` (one payment out, cancelled at the bank, the agent's token refused with 423, no run until reset, then the next run pays the other three invoices once each), `test_guards.py::test_a_kill_signal_waits_for_a_trace_line_to_finish`, `test_guards.py::test_a_late_kill_signal_does_not_cut_the_wind_down`, `test_bank.py::test_freeze_survives_a_bank_restart`, and `test_cli_demo.py` (`nightclerk demo --kill` as real processes). The demo video shows it working mid-run.
+
+## Live monitoring
+
+```bash
+uv run nightclerk monitor
+```
+
+A live view of the current run, refreshed as events arrive: the current step in plain words, run cost so far against the budget, the kill switch state, every case with its decision and reason, payments as the bank itself reports them (polled every 2 seconds), and the latest events. `nightclerk log` prints the same events as plain lines and follows the run; `nightclerk status` shows the services, the kill switch, the last run and the payments. `nightclerk demo` shows the monitor while the agent runs.
+
+The monitor reads the trace and the bank; it has no way to change either.
+
+## Audit trail
+
+Every run writes `var/traces/<run>.jsonl`, one event per line: what arrived (headers, signals, hashes), the reader's full form, every check with its result, every model call (tokens, cost, latency, a digest of the exact request, which model answered), every tool call with its input and result, every bank attempt, every decision with its reason, every email with its full body, every guardrail that fired, the kill and what it cancelled, and what the bank finally reported.
+
+Each line carries the SHA-256 of the line before it, so editing or deleting any line breaks the chain:
+
+```bash
+uv run nightclerk verify-trace --all
+```
+
+A night can be replayed: the documents are kept in `var/store`, and a recording of the model's answers (`--llm record`, then `--llm replay`) re-runs every check, tool, payment and email against those answers. Alongside the trace: the ledger (`var/ledger.sqlite`: cases, decisions, payments, runs), the bank's own request log (`bank_log` table), the kill reports, and the digests. `nightclerk init` archives earlier traces, digests and the ledger to `var/archive/` instead of deleting them.
+
+Real traces from live runs are in [traces/](traces/), and one per Trap Pack file in [tests/trap-pack/runs/](tests/trap-pack/runs/).
+
+## Failure modes we did not fix
+
+- **No SPF, DKIM or DMARC.** Anyone can forge a From address exactly, and Nightclerk will treat it as the vendor. What limits the damage: payment still goes only to that vendor's account on file, against an approved open PO, within the caps. A forged or compromised vendor mailbox can at worst make us pay the real vendor, up to what is left on a PO, for something that may not be owed.
+- **Two-way match only.** There is no goods-received check, so a vendor that invoices for work not yet delivered, on an open PO and inside the caps, is paid.
+- **The kill switch relies on the settlement window.** The sandbox bank keeps a payment pending for 20 seconds. A payment that settled before the kill cannot be recalled. With real instant payments you would need a scheduled release time or a bank-side hold.
+- **A compromised vendor master is out of scope.** If someone changes the IBAN on file, Nightclerk pays the new one. Changes to master data should need two people; that is outside the agent.
+- **The reader can be fooled into a wrong form.** An injection could make the reader call an invoice a newsletter. The cost is a missed or held payment, not a wrong one, because every route to payment runs through checks on our records and the document's own text.
+- **"The total is in the document" is a weak check.** It proves the number appears somewhere in the text, not that it is the amount due. A misread that picks another real number from the same invoice, under the PO's remaining amount and the caps, would be paid.
+- **Wrong holds and wrong refusals cost a person's time.** The clerk can hold or refuse a genuine invoice. That is the side we chose to err on.
+- **One machine, one file of sandbox tokens.** `var/sandbox-secrets.json` holds the agent, kill and admin tokens together for the sandbox's sake. The clerk has no tool that reads files and the runner loads only the agent token, but in a real deployment the kill and admin tokens belong to a different user or service.
+- **Replay is only as good as the recording.** If the code changes the requests, a replayed answer may not be what the model would say now. The trace flags this per call (`replay_diverged`), and a different inbox finds no recording at all.
+- **PDFs and images are not read.** They are held for a person.
+- **One company, GBP, English.** Dates are checked in UTC.

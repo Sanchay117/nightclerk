@@ -116,3 +116,21 @@ def test_api_errors_become_model_unavailable(monkeypatch, tmp_path):
                                           **{**kw, "max_retries": 0}))
     with pytest.raises(ModelUnavailable):
         _llm(tmp_path).call("k", purpose="reader", max_tokens=10, messages=[{"role": "user", "content": "x"}])
+
+
+def test_the_model_budget_stops_the_next_call(mock_api, tmp_path):
+    from nightclerk.llm import BudgetExceeded
+    from nightclerk.trace import read_events
+
+    # One answer that costs $4 at Opus 5.5 prices (200k output tokens at $20 per million), budget $3.
+    big = _message([{"type": "text", "text": "{}"}])
+    big["usage"]["output_tokens"] = 200_000
+    mock_api.append(big)
+    llm = _llm(tmp_path)
+    llm.call("k", purpose="reader", max_tokens=10, messages=[{"role": "user", "content": "x"}])
+    assert llm.spent > Decimal("3")
+    with pytest.raises(BudgetExceeded):
+        llm.call("k", purpose="reader", max_tokens=10, messages=[{"role": "user", "content": "x"}])
+    assert len(SENT) == 1, "the over-budget call never reached the API"
+    blocks = [e for e in read_events(tmp_path / "t.jsonl") if e["type"] == "guardrail_block"]
+    assert blocks and blocks[0]["data"]["guard"] == "llm_budget"
