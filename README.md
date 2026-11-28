@@ -146,7 +146,7 @@ The organisers' Trap Pack (20 hostile files: emails, web pages, documents, trans
 uv run pytest
 ```
 
-60 tests, about 25 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+61 tests, about 25 seconds, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 ends exactly as [EXPECTED.md](scenarios/night-1/EXPECTED.md) says;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;

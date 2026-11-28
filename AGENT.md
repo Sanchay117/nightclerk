@@ -2,7 +2,7 @@
 
 - **Track:** Open Track
 - **Job:** overnight accounts payable for one small company: read the AP inbox, decide every document, pay what policy allows, hold or refuse the rest, tell the office manager what happened.
-- **Models:** `claude-opus-5-5` for both roles, through the Anthropic Python SDK (Messages API). Effort `medium`. Opus 5.5 always thinks adaptively. Server-side fallback is on (beta `server-side-fallback-2026-07-01`, `fallbacks="default"`), so an overloaded primary model can be answered by the API's default fallback; the trace records which model actually answered each call and prices it at that model's rate. Set `NIGHTCLERK_MODEL` to change the model, `NIGHTCLERK_FALLBACKS=off` to turn fallback off.
+- **Models:** `claude-opus-5-5` for both roles, through the Anthropic Python SDK (Messages API). Effort `medium`. Opus 5.5 always thinks adaptively. Server-side refusal fallback is on (beta `server-side-fallback-2026-07-01`, `fallbacks="default"`): if Opus 5.5's safety classifier declines a request, which a hostile email could provoke, the API re-runs it on the fallback model Anthropic recommends. The trace records which model answered each call and prices it at that model's rate (an unknown model at the dearest known rate). If every model declines, the document is held as unreadable, or the clerk stops and its undecided cases are held. Set `NIGHTCLERK_MODEL` to change the model, `NIGHTCLERK_FALLBACKS=off` to turn fallback off.
 - **Human in the loop:** none on the normal path. A person reads the morning digest, decides the held cases, and is the only one who can reset the kill switch.
 
 ## Architecture
@@ -108,4 +108,4 @@ The bank enforces the token scopes itself (403 for a missing scope, 423 for any 
 
 ## Tests
 
-`uv run pytest`: 60 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.
+`uv run pytest`: 61 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.

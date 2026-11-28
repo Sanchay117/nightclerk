@@ -30,6 +30,9 @@ DEFAULT_MODEL = "claude-opus-5-5"
 # USD per million tokens: input, output, cache write (5 min), cache read.
 PRICES: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {
     "claude-opus-5-5": (Decimal("4"), Decimal("20"), Decimal("5"), Decimal("0.20")),
+    # Where server-side refusal fallback can send a declined Opus 5.5 request:
+    "claude-opus-5": (Decimal("5"), Decimal("25"), Decimal("6.25"), Decimal("0.50")),
+    "claude-opus-4-8": (Decimal("5"), Decimal("25"), Decimal("6.25"), Decimal("0.50")),
     "claude-sonnet-5-5": (Decimal("2"), Decimal("10"), Decimal("2.5"), Decimal("0.10")),
     "claude-haiku-5-5": (Decimal("0.10"), Decimal("0.50"), Decimal("0.125"), Decimal("0.01")),
 }
@@ -45,7 +48,9 @@ class ModelUnavailable(Exception):
 
 
 def cost_of(model: str, usage: dict) -> Decimal:
-    p_in, p_out, p_cw, p_cr = PRICES.get(model, PRICES[DEFAULT_MODEL])
+    # A model we have no price for is charged at the dearest known rate, so the
+    # run budget can only be overcounted, never undercounted.
+    p_in, p_out, p_cw, p_cr = PRICES.get(model) or max(PRICES.values(), key=lambda p: p[1])
     m = Decimal(1_000_000)
     return (
         Decimal(usage.get("input_tokens") or 0) * p_in / m

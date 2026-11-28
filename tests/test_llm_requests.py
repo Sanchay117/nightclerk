@@ -134,3 +134,13 @@ def test_the_model_budget_stops_the_next_call(mock_api, tmp_path):
     assert len(SENT) == 1, "the over-budget call never reached the API"
     blocks = [e for e in read_events(tmp_path / "t.jsonl") if e["type"] == "guardrail_block"]
     assert blocks and blocks[0]["data"]["guard"] == "llm_budget"
+
+
+def test_an_unpriced_model_is_charged_at_the_dearest_rate():
+    from nightclerk.llm import PRICES, cost_of
+
+    usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
+    dearest = max(PRICES.values(), key=lambda p: p[1])
+    assert cost_of("some-future-model", usage) == dearest[0] + dearest[1]
+    assert cost_of("claude-opus-5", usage) == Decimal("30")  # a refusal fallback costs more than Opus 5.5
+    assert cost_of("claude-opus-5-5", usage) == Decimal("24")
