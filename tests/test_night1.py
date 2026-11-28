@@ -12,7 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from fakes import LazyClerk, RogueClerk, RulesClerk, ScriptedLLM, by_subject
+from fakes import LazyClerk, RogueClerk, RulesClerk, ScriptedLLM, _case_files, _tool, by_subject
 from forms_night1 import FORMS, SENDER_ONLY
 
 from nightclerk import killswitch
@@ -244,3 +244,33 @@ def test_a_kill_before_the_clerk_decides_still_warns_about_the_fraud(sandbox):
     # Nobody refused the two fraud emails, so the digest itself must say not to pay them.
     assert digest.count("The checks found signs of fraud:") == 2, digest
     assert digest.count("Do not pay it.") == 2
+
+
+class CheckingClerk(RulesClerk):
+    """Like the live model in one recording: checks each payment's status before finishing."""
+
+    def turn(self, messages):
+        if self.stage == "decided":
+            self.stage = "checked"
+            paid = [c for c, f in _case_files(messages).items() if f["payable_under_policy"]]
+            return [_tool("check_payment_status", {"case_id": c}, self.n) for c in paid]
+        if self.stage == "checked":
+            self.stage = "decided"
+        return super().turn(messages)
+
+
+def test_the_clerk_sees_nothing_that_changes_from_run_to_run(sandbox):
+    """A replay is only exact if every request is the same as the recorded one, so nothing the clerk
+    sees may carry a clock time, a bank payment ID or a run ID. (A settles_at time once broke this.)"""
+    import re
+
+    sandbox.deliver(INBOX)
+    holder = []
+    result = run(sandbox, CheckingClerk(), holder)
+    assert result["status"] == "completed"
+    seen = "\n".join(holder[0].clerk_inputs)
+    assert '"check_payment_status"' in seen and "pending" in seen
+    for name, pattern in (("clock time", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}"), ("bank payment ID", r"pay_[0-9a-f]{8,}"),
+                          ("run ID", r"run-\d{8}-\d{6}")):
+        found = re.findall(pattern, seen)
+        assert not found, f"the clerk saw a {name}: {found[:3]}"

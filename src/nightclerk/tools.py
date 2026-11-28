@@ -280,7 +280,13 @@ class Tools:
             self.ctx.ledger.set_payment_status(rec.case_id, b["status"])
             if b["status"] == "settled":
                 self.ctx.ledger.update_case(rec.case_id, status="paid")
-        return {"case_id": rec.case_id, "status": b["status"], "amount": b["amount"], "settles_at": b["settles_at"]}
+        # No clock times here: what the clerk sees must be the same on every run of the same
+        # night, or a recorded run could never be replayed exactly.
+        out = {"case_id": rec.case_id, "status": b["status"], "amount": b["amount"]}
+        if b["status"] == "pending":
+            out["note"] = ("Pending payments settle on their own at the end of the bank's settlement window. "
+                           "No need to wait: Nightclerk checks every payment again before the morning digest.")
+        return out
 
     # ---- decisions ---------------------------------------------------
     def schedule_payment(self, a: dict) -> dict:
