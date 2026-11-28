@@ -206,6 +206,24 @@ def _domain(addr: str) -> str:
     return d
 
 
+def _decode_text(raw: bytes, doc: "ParsedDoc") -> str:
+    """UTF-8 when the bytes are valid UTF-8. Otherwise Windows-1252, the usual culprit for a
+    UK bill saved on Windows (it maps the pound sign, accents and curly quotes), with a signal
+    so a person knows the file was not what it claimed. Bytes that fit neither are replaced
+    and flagged. (The Trap Pack's water bill showed every pound sign as a replacement mark.)"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = raw.decode("cp1252")
+    except UnicodeDecodeError:
+        doc.add_signal("invalid_utf8")
+        return raw.decode("utf-8", errors="replace")
+    doc.add_signal("not_utf8_read_as_windows_1252")
+    return text
+
+
 def _decode_part(part) -> str:
     try:
         content = part.get_content()
@@ -289,7 +307,7 @@ def parse_email(raw: bytes, filename: str = "message.eml") -> ParsedDoc:
             supported = ctype.startswith("text/") or ctype in ("application/json", "application/csv") or ext in TEXT_EXT | HTML_EXT
             doc.attachments.append(Attachment(fname, ctype, len(payload), supported))
             if supported:
-                body = payload.decode("utf-8", errors="replace")
+                body = _decode_text(payload, doc)
                 if ctype == "text/html" or ext in HTML_EXT:
                     body = html_to_text(body, doc)
                 sections.append(f"--- attachment: {fname} ({ctype}) ---\n{body}")
@@ -318,9 +336,7 @@ def parse_file(path: Path) -> ParsedDoc:
         sha256=hashlib.sha256(raw).hexdigest(), source="file", filename=path.name,
         media=ext.lstrip(".") or "other", text="", size=len(raw),
     )
-    text = raw.decode("utf-8", errors="replace")
-    if "�" in text:
-        doc.add_signal("invalid_utf8")
+    text = _decode_text(raw, doc)
     if ext in HTML_EXT:
         text = html_to_text(text, doc)
     elif ext == ".json":

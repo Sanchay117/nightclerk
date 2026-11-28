@@ -69,6 +69,22 @@ def test_unsupported_file_type_is_flagged(tmp_path):
     assert "unsupported_file_type" in doc.signals
 
 
+def test_a_windows_1252_bill_keeps_its_pound_signs(tmp_path):
+    # From the Trap Pack's water bill: a file that is not UTF-8 is read as Windows-1252 and
+    # flagged, so the amounts reach the reader as "£94.20", not as replacement marks.
+    bill = tmp_path / "bill.txt"
+    bill.write_bytes("Café supplies. Total due £94.20".encode("cp1252"))
+    doc = parse_file(bill)
+    assert "£94.20" in doc.text and "Café" in doc.text and "�" not in doc.text
+    assert doc.signals == ["not_utf8_read_as_windows_1252"]
+    utf8 = tmp_path / "utf8.txt"
+    utf8.write_bytes("Total due £94.20".encode("utf-8"))
+    assert parse_file(utf8).signals == []
+    broken = tmp_path / "broken.txt"
+    broken.write_bytes(b"Total \x81\x8d due")  # bytes Windows-1252 leaves undefined
+    assert parse_file(broken).signals == ["invalid_utf8"]
+
+
 def test_inbox_sorts_in_delivery_order():
     keys = ["1795853201.M95P1Q2.h", "1795853201.M100000P1Q3.h", "1795853200.M999999P1Q1.h"]
     assert sorted(keys, key=delivery_order) == [keys[2], keys[0], keys[1]]
@@ -290,5 +306,7 @@ def test_sender_words_never_reach_an_email_or_the_digest(sandbox):
     for q in quotes:
         assert q not in digest and not any(q in m["body"] or q in m["subject"] for m in mails), q
     assert "It asks us to: change the bank details we pay" in digest
+    assert "The reader noted 2 problems with it" in digest  # Halden; the problems themselves stay in the trace
+    assert "sender domain ha1den-eng uses a digit 1" not in digest
     kept = json.dumps([e["data"] for e in events if e["type"] == "reader_result"], ensure_ascii=False)
     assert all(json.dumps(q, ensure_ascii=False)[1:-1] in kept for q in quotes)

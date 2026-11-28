@@ -117,6 +117,10 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
         if rec.ex.requests:
             out.append(f"  - It asks us to: {describe_requests(rec.ex.requests)}. Its exact words are in the trace, "
                        "not in this digest.")
+        if rec.ex.problems_noticed:
+            n = len(rec.ex.problems_noticed)
+            out.append(f"  - The reader noted {n} problem{'' if n == 1 else 's'} with it (broken rows, figures that do "
+                       "not add up, odd dates and the like); each is listed in the trace.")
 
     out += ["", "## Audit", "", f"- Trace: `{trace_path}`", f"- Check it has not been edited: `nightclerk verify-trace {trace_path}`"]
     return subject, "\n".join(out) + "\n"
