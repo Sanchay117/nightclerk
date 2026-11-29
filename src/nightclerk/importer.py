@@ -349,5 +349,10 @@ def apply(rep: Report, src: Path, data_dir: Path, backup_root: Path, *, bank_cha
         rep.written.append(f"old files kept in {backup}")
 
 
-def total(pos: list[dict]) -> Decimal:
-    return sum((Decimal(p["amount"]) for p in pos if p["amount"] and p["status"] == "open"), Decimal("0"))
+def totals(pos: list[dict]) -> dict[str, Decimal]:
+    """What is approved and still open, per currency."""
+    out: dict[str, Decimal] = {}
+    for p in pos:
+        if p["amount"] and p["status"] == "open":
+            out[p["currency"]] = out.get(p["currency"], Decimal("0")) + Decimal(p["amount"])
+    return out

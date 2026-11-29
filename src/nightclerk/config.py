@@ -176,11 +176,17 @@ class SandboxSecrets:
     agent: may create and read payments. It cannot cancel.
     kill: may cancel and read payments. It cannot create.
     admin: may seed and reset the sandbox. Only `nightclerk init` uses it.
+    monitor: may read payments and the account. It cannot create or cancel.
+      The live monitor and `status` use it.
     """
 
     agent: str
     kill: str
     admin: str
+    monitor: str
+
+
+TOKEN_NAMES = ("agent", "kill", "admin", "monitor")
 
 
 def sandbox_secrets(create: bool = False) -> SandboxSecrets:
@@ -189,11 +195,14 @@ def sandbox_secrets(create: bool = False) -> SandboxSecrets:
         if not create:
             raise FileNotFoundError(f"{p} is missing. Run `nightclerk init` first.")
         p.parent.mkdir(parents=True, exist_ok=True)
-        data = {k: secrets.token_urlsafe(24) for k in ("agent", "kill", "admin")}
-        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.chmod(p, 0o600)
+        p.write_text("{}", encoding="utf-8")
     data = json.loads(p.read_text(encoding="utf-8"))
-    return SandboxSecrets(agent=data["agent"], kill=data["kill"], admin=data["admin"])
+    missing = [k for k in TOKEN_NAMES if k not in data]
+    if missing:  # a new install, or one from before the monitor had its own token
+        data.update({k: secrets.token_urlsafe(24) for k in missing})
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.chmod(p, 0o600)
+    return SandboxSecrets(**{k: data[k] for k in TOKEN_NAMES})
 
 
 def env(name: str, default: str | None = None) -> str | None:

@@ -47,6 +47,21 @@ def test_scopes_are_enforced(bank_factory):
     assert kill.cancel(p["id"], "kill switch")["status"] == "cancelled"
 
 
+def test_the_monitor_token_can_only_read(bank_factory):
+    bank = bank_factory(settle_delay=30)
+    agent, watcher = bank.client("agent"), bank.client("monitor")
+    p, _ = pay(agent)
+    assert watcher.get(p["id"])["status"] == "pending" and watcher.account()["pending_out"]
+    for act in (lambda: watcher.cancel(p["id"], "the monitor should not cancel"),
+                lambda: pay(watcher, key="nc-monitor-tries-to-pay"),
+                lambda: watcher.freeze("the monitor should not freeze"),
+                lambda: watcher.unfreeze()):
+        with pytest.raises(BankError) as e:
+            act()
+        assert e.value.status == 403
+    assert agent.get(p["id"])["status"] == "pending"
+
+
 def test_pending_can_cancel_settled_cannot(bank_factory):
     bank = bank_factory(settle_delay=0.3)
     agent, kill = bank.client("agent"), bank.client("kill")

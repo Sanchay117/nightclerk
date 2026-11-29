@@ -112,11 +112,15 @@ class VerifyResult:
     error: str | None = None
     complete: bool = False  # the last event is run_end
     anchor_checked: bool = False  # the digest's head hash was found in the trace
+    end_covered: bool = False  # run_end matches the run_result the digest's head covers
 
 
-# What the runner may write after it takes the head hash for the digest: the
-# digest email itself (or the outbox refusing it) and run_end.
+# What the runner may write after it takes the head hash for the digest, each at
+# most once: the digest email itself (or the outbox refusing it) and run_end.
 AFTER_ANCHOR = {"email_sent", "guardrail_block", "digest_email_failed", "run_end"}
+# run_result is written just before the head is taken, so the digest covers it,
+# and run_end must repeat these fields exactly.
+RESULT_FIELDS = ("status", "cost_usd", "model_calls", "clerk", "case_status_counts")
 _ANCHOR = re.compile(r"event (\d+), hash `([0-9a-f]{64})`")
 
 
@@ -137,6 +141,7 @@ def verify(path: Path, anchor: tuple[int, str] | None = None) -> VerifyResult:
     last_type = None
     seen: dict[int, tuple[str, int]] = {}  # seq -> (hash, position)
     types: list[str] = []
+    datas: list[dict] = []
     for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
@@ -153,6 +158,7 @@ def verify(path: Path, anchor: tuple[int, str] | None = None) -> VerifyResult:
         prev = digest
         seen[rec["seq"]] = (digest, n)
         types.append(rec["type"])
+        datas.append(rec.get("data") or {})
         last_type = rec["type"]
         n += 1
     complete = last_type == "run_end"
@@ -166,11 +172,28 @@ def verify(path: Path, anchor: tuple[int, str] | None = None) -> VerifyResult:
     if got != want:
         return VerifyResult(False, n, f"event {seq} does not match the hash in the digest: the trace was "
                                       "rewritten after the digest was sent", complete=complete)
-    extra = [t for t in types[pos + 1:] if t not in AFTER_ANCHOR]
+    tail = types[pos + 1:]
+    extra = [t for t in tail if t not in AFTER_ANCHOR]
     if extra:
         return VerifyResult(False, n, f"events after the digest was written ({', '.join(sorted(set(extra)))}): "
                                       "lines were added", complete=complete)
-    return VerifyResult(True, n, complete=complete, anchor_checked=True)
+    twice = sorted({t for t in tail if tail.count(t) > 1})
+    if twice:
+        return VerifyResult(False, n, f"more than one {', '.join(twice)} after the digest was written: "
+                                      "lines were added", complete=complete)
+    if any(t == "email_sent" and d.get("kind") != "morning_digest" for t, d in zip(tail, datas[pos + 1:])):
+        return VerifyResult(False, n, "an email other than the digest after the digest was written: "
+                                      "lines were added", complete=complete)
+    result = next((datas[i] for i in range(pos, -1, -1) if types[i] == "run_result"), None)
+    covered = False
+    if complete and result is not None:
+        end = datas[-1]
+        changed = [f for f in RESULT_FIELDS if end.get(f) != result.get(f)]
+        if changed:
+            return VerifyResult(False, n, f"run_end does not match the run_result the digest covers "
+                                          f"({', '.join(changed)}): run_end was edited", complete=complete)
+        covered = True
+    return VerifyResult(True, n, complete=complete, anchor_checked=True, end_covered=covered)
 
 
 def digest_for(trace_path: Path, digests_dir: Path | None = None) -> Path | None:

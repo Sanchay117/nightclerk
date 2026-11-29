@@ -226,6 +226,13 @@ def test_a_kill_during_the_bank_check_is_marked_in_the_trace(sandbox):
                          ("reconcile_start", "this run, after the kill")], recon
     assert recon[-1][0] == "reconcile_end"
     assert len(reports[0]["cancelled"]) == 4
+    # The clerk's own summary ("Paid ...") was written before the kill cancelled those payments,
+    # so the digest leaves it out rather than contradict its own "0 paid".
+    digest = Path(result["digest"]).read_text(encoding="utf-8")
+    assert "0 paid" in result["subject"] and "Nightclerk's summary:" not in digest
+    assert "summary was written before the kill switch stopped the run" in digest
+    v = verify(Path(result["trace"]), anchor_from_digest(digest))
+    assert v.ok and v.complete and v.anchor_checked and v.end_covered
 
 
 def test_a_kill_before_the_clerk_decides_still_warns_about_the_fraud(sandbox):

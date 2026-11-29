@@ -99,7 +99,11 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
         cost_note = (f"Model cost $0.00: the model's answers were replayed from a recording "
                      f"(they cost ${recorded_cost:.2f} when recorded live).")
     out.append(f"Run `{ctx.run_id}` ended with status **{status}**. {cost_note}")
-    if summary:
+    if summary and status == "killed":
+        # Written before the kill, so it can describe payments the kill then cancelled.
+        out += ["", "Nightclerk's own summary was written before the kill switch stopped the run, so it is "
+                    "left out here; it is in the trace. The sections below show what the bank reports."]
+    elif summary:
         out += ["", f"Nightclerk's summary: {summary}"]
     if extra:
         out += [""] + extra

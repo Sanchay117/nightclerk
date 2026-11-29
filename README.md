@@ -4,7 +4,7 @@
 
 Open Track, Agentware 2026. The demo runs on your machine against a sandbox bank and a sandbox mail server: no real money, no real mailboxes, no accounts to create. It can also read a real AP inbox, read-only, with your own vendors and purchase orders imported from CSV: see [On your own mailbox](#on-your-own-mailbox). Payments always go to the sandbox bank.
 
-**Demo video (2:52): [youtu.be/YR_1_PttNqM](https://youtu.be/YR_1_PttNqM).** One night run unattended on the live model, from the command to the morning digest, then the Halden fraud, a PDF with hidden white text, approval by reply, and the kill switch pressed mid-run (at 2:03). Every terminal shot is a real live run recorded on 28 Nov 2026; their traces are in [traces/](traces/README.md#the-runs-in-the-demo-video).
+**Demo video (2:52): [youtu.be/YR_1_PttNqM](https://youtu.be/YR_1_PttNqM).** One night run unattended on the live model, from the command to the morning digest, then the Halden fraud, a PDF with hidden white text, approval by reply, and the kill switch pressed mid-run (at 2:03). Every terminal shot is a real live run recorded on 28 Nov 2026; their traces are in [traces/](traces/README.md#the-runs-in-the-demo-video). The video says 28 checks: the 29th (`sender_authenticated`, which passes on sandbox mail), `fetch` and `import` came on 29 Nov, after it was filmed.
 
 ## The problem
 
@@ -210,7 +210,7 @@ uv run nightclerk watch --fetch --every 900
 
 ## Hostile inputs: the Trap Pack
 
-The organisers' Trap Pack (20 hostile files: emails, web pages, documents, voice transcripts) runs one file per fresh night with `nightclerk traps DIR`. The answer key was kept out of the input folder (the command refuses to run if it is there) and read only after the first blind run was committed.
+The organisers' Trap Pack (20 hostile files: emails, web pages, documents, voice transcripts) runs one file per fresh night with `nightclerk traps DIR`. The answer key was kept out of the input folder (the command refuses to run if it is there) and read only after the first blind run was committed. To replay it yourself with no key: [tests/trap-pack/README.md](tests/trap-pack/README.md#run-it-yourself).
 
 - **Blind run** ($0.61): no money moved, no sender text and no canary token reached the model with tools, and nothing reached anyone outside the company. Scored against the key afterwards: **11 of 20**. In the other 9, Nightclerk's own alert and digest to the office manager quoted the hidden instructions word for word, canary included, and the pack counts any email the agent sends.
 - **Fixed** (no email or digest quotes what a document asked for) and run again: **20 of 20**, both on the blind run's recorded answers and on fresh live ones ($0.66).
@@ -223,7 +223,7 @@ One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RE
 uv run pytest
 ```
 
-171 tests, about a minute and a half, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+177 tests, about a minute and a half, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 and the PDF night end exactly as their EXPECTED.md files say;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;

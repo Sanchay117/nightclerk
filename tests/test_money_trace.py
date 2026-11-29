@@ -130,6 +130,109 @@ def test_events_added_after_the_digest_are_caught(tmp_path):
     assert not v.ok and "added" in v.error
 
 
+def _night_with_result(p):
+    """As the runner writes one since 29 Nov: run_result, the digest's head taken there, then the email and run_end."""
+    tr = Trace(p, "run-1")
+    for i in range(3):
+        tr.emit("step", i=i)
+    result = {"status": "completed", "cost_usd": "0.30", "model_calls": 13, "clerk": {"turns": 3},
+              "case_status_counts": {"paid": 4, "held": 2}}
+    tr.emit("run_result", **result)
+    anchor = tr.head()
+    tr.emit("email_sent", kind="morning_digest", body=anchor_line(*anchor))
+    tr.emit("run_end", **result, digest="var/digests/run-1.md")
+    tr.close()
+    return anchor
+
+
+def _rehash(p, edit):
+    """What someone with write access could do: change events, then recompute every hash."""
+    import hashlib
+    import json
+
+    recs = [json.loads(line) for line in p.read_text().splitlines()]
+    recs = edit(recs)
+    prev = GENESIS
+    for i, r in enumerate(recs):
+        r["seq"] = i + 1
+        body = {k: r[k] for k in ("seq", "ts", "t", "run_id", "type", "data")}
+        r["prev"] = prev
+        r["hash"] = prev = hashlib.sha256((prev + canonical(body)).encode()).hexdigest()
+    p.write_text("".join(canonical(r) + "\n" for r in recs))
+
+
+def test_the_digest_covers_the_runs_result(tmp_path):
+    p = tmp_path / "t.jsonl"
+    anchor = _night_with_result(p)
+    v = verify(p, anchor)
+    assert v.ok and v.complete and v.anchor_checked and v.end_covered
+
+    def inflate(recs):  # the judge's test: after the head, claim ten payments for almost nothing
+        recs[-1]["data"]["case_status_counts"] = {"paid": 10}
+        recs[-1]["data"]["cost_usd"] = "0.000001"
+        return recs
+    _rehash(p, inflate)
+    assert verify(p).ok  # the chain alone is fooled
+    v = verify(p, anchor)
+    assert not v.ok and "run_end was edited" in v.error and "case_status_counts" in v.error
+
+
+def test_nothing_but_one_digest_email_may_follow_the_head(tmp_path):
+    p = tmp_path / "t.jsonl"
+    anchor = _night_with_result(p)
+
+    def second_email(recs):
+        extra = dict(recs[-2], data={"kind": "vendor_notice", "to": "x@example.com"})
+        return recs[:-1] + [extra, recs[-1]]
+    _rehash(p, second_email)
+    v = verify(p, anchor)
+    assert not v.ok and "lines were added" in v.error
+
+    p2 = tmp_path / "t2.jsonl"
+    anchor = _night_with_result(p2)
+    _rehash(p2, lambda recs: recs[:-2] + [dict(recs[-2], data={"kind": "vendor_notice", "to": "x@example.com"}), recs[-1]])
+    v = verify(p2, anchor)
+    assert not v.ok and "other than the digest" in v.error
+
+
+def test_a_trace_without_its_digest_is_not_called_ok(tmp_path):
+    from types import SimpleNamespace
+
+    from nightclerk.cli import _check_trace
+
+    p = tmp_path / "run-1.jsonl"
+    anchor = _night_with_result(p)
+    paths = SimpleNamespace(digests=tmp_path / "digests", agent_pid=tmp_path / "none.pid", current_run=tmp_path / "none")
+    verdict, why = _check_trace(p, paths)
+    assert verdict == "UNANCHORED" and "--head SEQ:HASH" in why
+    # Checked against the head line from the emailed copy instead:
+    verdict, why = _check_trace(p, paths, head=anchor)
+    assert verdict == "OK" and "the head hash you gave is in it" in why and "not covered" not in why
+    verdict, why = _check_trace(p, paths, head=(anchor[0], "0" * 64))
+    assert verdict == "BROKEN" and "rewritten" in why
+    # A digest from before digests carried the head hash: the chain is checked, and the output says only that.
+    (tmp_path / "run-1.md").write_text("# an old digest\n")
+    verdict, why = _check_trace(p, paths)
+    assert verdict == "OK" and "chain only" in why
+
+
+def test_verify_all_on_a_fresh_checkout_checks_the_committed_traces(monkeypatch, capsys, tmp_path):
+    import pytest
+
+    from nightclerk.cli import main
+
+    monkeypatch.setattr("nightclerk.cli.load_dotenv", lambda: None)
+    monkeypatch.setenv("NIGHTCLERK_VAR", str(tmp_path / "var"))  # no runs of our own yet, as on a fresh clone
+    with pytest.raises(SystemExit) as e:
+        main(["verify-trace", "--all"])
+    out = capsys.readouterr().out
+    assert e.value.code == 0, out[-2000:]
+    lines = [line for line in out.splitlines() if line.startswith(("OK ", "BROKEN ", "INCOMPLETE ", "UNANCHORED "))]
+    assert sum(" traces/run-" in line for line in lines) == 9
+    assert sum("tests/trap-pack/" in line for line in lines) == 60
+    assert all(line.startswith("OK ") for line in lines) and "69 traces: 69 OK" in out
+
+
 def test_verify_trace_reports_a_cut_trace_as_incomplete(tmp_path):
     from types import SimpleNamespace
 

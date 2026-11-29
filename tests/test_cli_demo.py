@@ -61,12 +61,12 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
         assert len(reports) == 1
 
         s = _cli(env, "run", "--llm", "replay", "--cassette", str(cassette))
-        assert s.returncode != 0 and "Kill switch is engaged" in (s.stdout + s.stderr)
+        assert s.returncode == 2 and "Kill switch is engaged" in (s.stdout + s.stderr)  # as README says
         # Starting afresh is no way round it either: demo and init refuse, and leave the evidence where it is.
         for again in (("demo", "--llm", "replay", "--cassette", str(cassette)), ("init",)):
             a = _cli(env, *again)
             said = a.stdout + a.stderr
-            assert a.returncode != 0 and "kill switch is engaged" in said and "kill --reset" in said, said[-2000:]
+            assert a.returncode == 2 and "kill switch is engaged" in said and "kill --reset" in said, said[-2000:]
         assert reports[0].exists()
         assert _cli(env, "kill", "--reset").returncode == 0
         v = _cli(env, "verify-trace", "--all")

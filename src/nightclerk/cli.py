@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import smtplib
@@ -152,7 +153,7 @@ def cmd_bank_serve(args) -> None:
     u = urlparse(bank_url())
     app = create_app(
         paths.bank_db,
-        {"agent": s.agent, "kill": s.kill, "admin": s.admin},
+        {"agent": s.agent, "kill": s.kill, "admin": s.admin, "monitor": s.monitor},
         settle_delay=float(os.environ.get("NIGHTCLERK_SETTLE_SECONDS", "20")),
         fault_rate=float(os.environ.get("NIGHTCLERK_BANK_FAULT_RATE", "0")),
     )
@@ -203,7 +204,8 @@ def cmd_up(args) -> None:
             continue
         if _healthy(name):
             _die(f"something else is already listening where the sandbox {name} should run. "
-                 f"Stop it, or set NIGHTCLERK_BANK_URL / NIGHTCLERK_SMTP_PORT.")
+                 "Stop it, or move the sandbox to free ports, for example: NIGHTCLERK_BANK_URL=http://127.0.0.1:8865 "
+                 "NIGHTCLERK_SMTP_PORT=2626 uv run nightclerk demo (or set them in .env).")
         log = _logfile(paths, name).open("ab")
         proc = subprocess.Popen(
             [sys.executable, "-m", "nightclerk.cli", f"{name}-serve"],
@@ -246,7 +248,8 @@ def _refuse_if_killed(paths: Paths) -> None:
     k = killswitch.engaged(paths)
     if k:
         _die(f"the kill switch is engaged ({k.get('reason', k)}). It stays on until a person resets it, "
-             "and starting afresh does not count: run `nightclerk kill --reset`, then try again.")
+             "and starting afresh does not count: run `nightclerk kill --reset`, then try again.",
+             code=2)  # what `run` exits with when the kill switch stops it, so a scheduler sees one code
 
 
 def _refuse_unless_sample(paths: Paths, what: str) -> None:
@@ -398,7 +401,7 @@ def cmd_fetch(args) -> None:
 
 def cmd_import(args) -> None:
     """Vendors and purchase orders from CSV exports. Checks everything; writes only with --apply."""
-    from .importer import apply, plan, total
+    from .importer import apply, plan, totals
 
     paths = get_paths()
     src = Path(args.dir).resolve()
@@ -412,7 +415,8 @@ def cmd_import(args) -> None:
     if rep.pos is not None:
         n_open = sum(1 for p in rep.pos if p["status"] == "open")
         _say(f"purchase_orders.csv: {len(rep.pos)} purchase orders, {n_open} open, "
-             f"{total(rep.pos):,.2f} {policy.base_currency} approved and open")
+             + (" + ".join(f"{v:,.2f} {c}" for c, v in sorted(totals(rep.pos).items()))
+                or f"0.00 {policy.base_currency}") + " approved and open")
     for e in rep.errors:
         _say(f"  ERROR {e}")
     for w in rep.warnings:
@@ -610,7 +614,7 @@ def cmd_monitor(args) -> None:
     policy = load_policy()
     bank = None
     try:
-        bank = _bank("kill", timeout=1.0)
+        bank = _bank("monitor", timeout=1.0)  # read only
     except FileNotFoundError:
         pass
     try:
@@ -710,12 +714,15 @@ def _kill_on_first_payment(paths: Paths, report: dict, stop: threading.Event) ->
         bank.close()
 
 
-def _check_trace(path: Path, paths) -> tuple[str, str]:
-    """(verdict, explanation) for one trace: OK, RUNNING, INCOMPLETE or BROKEN."""
+def _check_trace(path: Path, paths, head: tuple[int, str] | None = None) -> tuple[str, str]:
+    """(verdict, explanation) for one trace: OK, RUNNING, INCOMPLETE, UNANCHORED or BROKEN.
+
+    `head` is the event number and hash from the copy of the digest that was
+    emailed, for checking a trace against more than the files next to it."""
     from .trace import anchor_from_digest, digest_for, verify
 
-    dg = digest_for(path, paths.digests)
-    anchor = anchor_from_digest(dg.read_text(encoding="utf-8")) if dg else None
+    dg = None if head else digest_for(path, paths.digests)
+    anchor = head or (anchor_from_digest(dg.read_text(encoding="utf-8")) if dg else None)
     r = verify(path, anchor)
     if not r.ok:
         return "BROKEN", f"{r.events} events, {r.error}"
@@ -726,9 +733,18 @@ def _check_trace(path: Path, paths) -> tuple[str, str]:
             return "RUNNING", f"{r.events} events so far, hash chain intact; the run has not finished"
         return "INCOMPLETE", (f"hash chain intact for {r.events} events, but there is no run_end: "
                               "the end of the trace is missing")
-    how = (f"its digest's head hash is in it ({dg.name})" if r.anchor_checked
-           else "no digest with a head hash to check it against")
-    return "OK", f"{r.events} events, hash chain intact, ends with run_end; {how}"
+    if not r.anchor_checked and dg is None:
+        return "UNANCHORED", (f"{r.events} events, hash chain intact, ends with run_end, but its digest is missing, "
+                              "so nothing outside this file vouches for it: a trace rewritten with every hash "
+                              "recomputed would look the same. Check it against the emailed digest with "
+                              "--head SEQ:HASH")
+    if not r.anchor_checked:
+        return "OK", (f"{r.events} events, hash chain intact, ends with run_end; chain only: its digest "
+                      f"({dg.name}) was written before digests carried the head hash (28 Nov 2026, 21:00 IST)")
+    how = "the head hash you gave is in it" if head else f"its digest's head hash is in it ({dg.name})"
+    end = ("" if r.end_covered else
+           "; run_end comes after that head and is not covered (traces from before 29 Nov 2026 have no run_result)")
+    return "OK", f"{r.events} events, hash chain intact, ends with run_end; {how}{end}"
 
 
 def cmd_verify(args) -> None:
@@ -736,18 +752,36 @@ def cmd_verify(args) -> None:
 
     paths = get_paths()
     targets = [Path(p) for p in args.paths] if args.paths else []
-    if args.all:
+    if args.all:  # this machine's runs, then the live runs committed with the repo
         targets += sorted(paths.traces.glob("*.jsonl"))
+        targets += sorted((paths.root / "traces").glob("*.jsonl"))
+        targets += sorted((paths.root / "tests" / "trap-pack").glob("**/trace.jsonl"))
+    targets = list({t.resolve(): t for t in targets}.values())
+    head = None
+    if args.head:
+        m = re.fullmatch(r"(\d+):([0-9a-f]{64})", args.head.strip().strip("`"))
+        if not m:
+            _die("--head takes the digest's event number and hash as SEQ:HASH, for example 124:3f9a...")
+        if len(targets) > 1 or args.all:
+            _die("--head checks one trace: name it")
+        head = (int(m.group(1)), m.group(2))
     if not targets:
         t = current_trace(paths)
         if not t:
-            _die("no trace given and no current run")
+            _die("no trace given and no current run (`--all` checks every trace, the committed ones included)")
         targets = [t]
-    bad = 0
+    verdicts: dict[str, int] = {}
     for t in targets:
-        verdict, why = _check_trace(t, paths)
-        _say(f"{verdict} {t}: {why}")
-        bad += verdict in ("BROKEN", "INCOMPLETE")
+        verdict, why = _check_trace(t, paths, head)
+        try:
+            shown = t.resolve().relative_to(paths.root.resolve())
+        except ValueError:
+            shown = t
+        _say(f"{verdict} {shown}: {why}")
+        verdicts[verdict] = verdicts.get(verdict, 0) + 1
+    if len(targets) > 1:
+        _say(f"{len(targets)} traces: " + ", ".join(f"{n} {v}" for v, n in sorted(verdicts.items())))
+    bad = sum(n for v, n in verdicts.items() if v in ("BROKEN", "INCOMPLETE", "UNANCHORED"))
     raise SystemExit(1 if bad else 0)
 
 
@@ -781,7 +815,7 @@ def cmd_status(args) -> None:
         _say(f"  payment {p['case_id']}: {p['amount']} {p['currency']} to {p['vendor_id']}, {p['status']}")
     if _bank_up():
         try:
-            acct = _bank("kill").account()
+            acct = _bank("monitor").account()
             _say(f"bank  balance {acct['balance']} {acct['currency']}, pending out {acct['pending_out']}")
         except Exception as e:
             _say(f"bank  {e}")
@@ -869,7 +903,7 @@ def _demo_night(console, paths: Paths, mode: str, cassette: Path, model: str | N
     if kill:
         kill_thread = threading.Thread(target=_kill_on_first_payment, args=(paths, kill_report, stop_kill), daemon=True)
         kill_thread.start()
-    bank = _bank("kill", timeout=1.0)
+    bank = _bank("monitor", timeout=1.0)  # the view only reads; the kill thread has its own client
     bank_live: dict = {}
     last_bank = 0.0
     try:
@@ -1027,9 +1061,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reset", action="store_true", help="a person allows runs again")
     p.set_defaults(fn=cmd_kill)
 
-    p = sp.add_parser("verify-trace", help="check a trace's hash chain")
+    p = sp.add_parser("verify-trace", help="check a trace's hash chain against its digest")
     p.add_argument("paths", nargs="*")
-    p.add_argument("--all", action="store_true")
+    p.add_argument("--all", action="store_true", help="every trace: var/traces, traces/ and tests/trap-pack/")
+    p.add_argument("--head", help="SEQ:HASH from the emailed digest, to check one trace against it")
     p.set_defaults(fn=cmd_verify)
     sp.add_parser("status", help="services, kill switch, last run, payments").set_defaults(fn=cmd_status)
     sp.add_parser("digest", help="print the latest morning digest").set_defaults(fn=cmd_digest)

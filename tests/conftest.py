@@ -11,7 +11,8 @@ import uvicorn
 from nightclerk.bank.client import BankClient
 from nightclerk.bank.server import create_app
 
-TOKENS = {"agent": "agent-token-test", "kill": "kill-token-test", "admin": "admin-token-test"}
+TOKENS = {"agent": "agent-token-test", "kill": "kill-token-test", "admin": "admin-token-test",
+          "monitor": "monitor-token-test"}
 
 
 def free_port() -> int:

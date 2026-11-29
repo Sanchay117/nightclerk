@@ -91,7 +91,7 @@ uv run nightclerk monitor
 
 A live view of the current run, refreshed as events arrive: the current step in plain words, run cost so far against the budget, the kill switch state, every case with its decision and reason, payments as the bank itself reports them (polled every 2 seconds), and the latest events. `nightclerk log` prints the same events as plain lines and follows the run; `nightclerk status` shows the services, the kill switch, the last run and the payments. `nightclerk demo` shows the monitor while the agent runs.
 
-The monitor reads the trace and the bank; it has no way to change either.
+The monitor reads the trace and the bank; it has no way to change either. Its bank token (`monitor`, also used by `status` and the demo's live view) can only read payments and the account: the bank answers 403 to it for anything else.
 
 The morning digest is the office manager's news of the night, so a digest that cannot be emailed (mail server down, say) is not dropped. It is saved in `var/digests` as always, the trace records `digest_email_failed`, `nightclerk run` prints a warning and exits 4 so a scheduler sees a failure even when the night went fine, `nightclerk status` lists it, and the next digest that does get through lists every one that did not (`test_digest_delivery.py`). If mail never comes back, nobody is told by email: whoever watches the scheduler or the server has to notice.
 
@@ -102,11 +102,17 @@ Every run writes `var/traces/<run>.jsonl`, one event per line: what arrived (hea
 Each line carries the SHA-256 of the line before it, so editing or deleting a line breaks the chain. A chain alone misses two things, so `verify-trace` checks two more:
 
 - **The end is there.** A finished run's last event is `run_end`. Lines cut off the end leave a shorter chain that still checks out, so a trace without `run_end` is reported as INCOMPLETE (or RUNNING, if the agent is still on it).
-- **It matches the copy that left.** The morning digest records the chain's head (event number and hash) when it was written, and is emailed to the office manager. `verify-trace` finds the digest next to the trace and checks the trace still holds that exact event, with nothing but the digest email and `run_end` after it. A trace rewritten with every hash recomputed, or cut short, fails.
+- **It matches the copy that left.** The morning digest records the chain's head (event number and hash) when it was written, and is emailed to the office manager. The head is taken just after `run_result` (the run's status, cost and case counts), so the digest covers the result too. `verify-trace` finds the digest next to the trace and checks the trace still holds that exact event, that nothing follows it but one digest email and `run_end`, and that `run_end` repeats `run_result` exactly. A trace rewritten with every hash recomputed, cut short, or with its result edited, fails.
+
+A finished trace whose digest is missing is reported as UNANCHORED and fails: nothing outside the file vouches for it. To check a trace against the copy in her mailbox rather than the file beside it, pass the head line from that email: `verify-trace TRACE --head SEQ:HASH`.
+
+`--all` checks this machine's runs and every trace committed with the repository (`traces/` and `tests/trap-pack/`):
 
 ```bash
 uv run nightclerk verify-trace --all
 ```
+
+Traces from before 28 Nov 2026, 21:00 IST (the Trap Pack runs) have digests without a head hash, so only their chain is checked, and the output says so. Traces from before 29 Nov (those in `traces/`) have no `run_result`, so their `run_end` is not covered by the head; the output says that too.
 
 A night can be replayed: the documents are kept in `var/store`, and a recording of the model's answers (`--llm record`, then `--llm replay`) re-runs every check, tool, payment and email against those answers. Alongside the trace: the ledger (`var/ledger.sqlite`: cases, decisions, payments, runs), the bank's own request log (`bank_log` table), the kill reports, and the digests. `nightclerk init` archives earlier traces, digests and the ledger to `var/archive/` instead of deleting them.
 
@@ -126,7 +132,7 @@ Real traces from live runs are in [traces/](traces/), and one per Trap Pack file
 - **Alerts still show the sender's From, Subject and the reader's one-line summary.** The office manager needs them to recognise the message. A token planted in a subject line, or one the reader repeats in its summary, would reach her inbox. Requests and the reader's list of problems are never quoted.
 - **Wrong holds and wrong refusals cost a person's time.** The clerk can hold or refuse a genuine invoice. That is the side we chose to err on.
 - **The trace's hashes are not keyed.** Anyone who can write the trace file and every copy of the digest (the file in `var/digests` and the email in the office manager's mailbox) can rewrite history. A real deployment would send the head hash somewhere the agent's machine cannot write, or sign it.
-- **One machine, one file of sandbox tokens.** `var/sandbox-secrets.json` holds the agent, kill and admin tokens together for the sandbox's sake. The clerk has no tool that reads files and the runner loads only the agent token, but in a real deployment the kill and admin tokens belong to a different user or service.
+- **One machine, one file of sandbox tokens.** `var/sandbox-secrets.json` holds the agent, kill, admin and monitor tokens together for the sandbox's sake. The clerk has no tool that reads files and the runner loads only the agent token, but in a real deployment the kill and admin tokens belong to a different user or service.
 - **Replay is only as good as the recording.** If the code changes the requests, a replayed answer may not be what the model would say now. The trace flags this per call (`replay_diverged`), and a different inbox finds no recording at all.
 - **Scanned PDFs, images and Word files are not read.** They are held for a person. A scan with a text layer is held too: nothing checks that the text matches the picture.
 - **PDF hidden-text detection has gaps.** It does not catch text covered by a shape or image drawn after it, text clipped away, text the same colour as a coloured box behind it, or hidden text inside form XObjects. Such text reaches the reader unlabelled. The reader still treats every document as data and the checks still decide, so the cost is a missed signal, not a payment to a new account.

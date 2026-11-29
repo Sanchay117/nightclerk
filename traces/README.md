@@ -7,6 +7,8 @@ uv run nightclerk verify-trace traces/run-20261128-154302-1f95.jsonl traces/run-
     traces/run-20261128-162832-32d6.jsonl traces/run-20261128-174001-2a44.jsonl traces/run-20261128-174040-0c77.jsonl
 ```
 
+Or every committed trace at once, these and the Trap Pack's, with `uv run nightclerk verify-trace --all`. These traces predate `run_result` (29 Nov), so the digest's head covers everything up to the digest but not `run_end`, and the output says so.
+
 | Run | What happened | Model cost |
 |---|---|---|
 | `run-20261128-154302-1f95` | Night 1, unattended, with every model answer recorded. This is the recording `nightclerk demo` replays ([scenarios/night-1/cassette.jsonl](../scenarios/night-1/cassette.jsonl)); a replay matches all 13 recorded requests. 4 paid (£5,908.40) to the accounts on file, Brightwire and Fernbank held, both fraud attempts refused, the duplicate and the newsletter closed, exactly as [EXPECTED.md](../scenarios/night-1/EXPECTED.md) says. 13 model calls, 52 seconds. | $0.30 |

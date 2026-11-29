@@ -98,6 +98,7 @@ The clerk cannot choose an email recipient, write an email body to anyone outsid
 | Clerk model | the 13 tools above | see sender text, choose payees, amounts, IBANs or recipients |
 | Agent process, bank token `agent` | `payments:create`, `payments:read`, `account:read` | cancel payments, unfreeze the bank, reset anything |
 | Kill switch, bank token `kill` | `payments:cancel`, `payments:read`, `account:read` | create payments |
+| Live monitor and `status`, bank token `monitor` | `payments:read`, `account:read` | create or cancel payments, freeze or unfreeze |
 | Admin (a person, `kill --reset`, `init`) | unfreeze, reset the sandbox | |
 | Outbox | send to staff and vendor contacts on file, 10 per run; through a real relay only if one is set, and then to staff only unless `NIGHTCLERK_RELAY_TO=all` | send to any other address (the sandbox mail server also captures anything addressed outside, and relays nothing) |
 | `fetch`, IMAP login from `.env` | CAPABILITY, STARTTLS, LOGIN, EXAMINE, UID SEARCH, UID FETCH with `(UID RFC822.SIZE)` or `(UID BODY.PEEK[])`, NOOP, LOGOUT | any other command: no STORE, COPY, MOVE, EXPUNGE, DELETE, APPEND or read-write SELECT; refused by the client before sending, and the session is read-only on the server too |
@@ -117,11 +118,11 @@ The bank enforces the token scopes itself (403 for a missing scope, 423 for any 
 | `var/mail/` | the sandbox mail server | Maildir per mailbox; outside addresses captured in `_external/` |
 | `var/KILL` | the kill switch | present while engaged |
 | `var/kill-reports.jsonl` | the kill switch | what each kill did and how long it took |
-| `var/sandbox-secrets.json` | `init` | the three sandbox bank tokens (mode 600) |
+| `var/sandbox-secrets.json` | `init` | the four sandbox bank tokens (mode 600) |
 | `var/imap-state.json` | `fetch` | per mailbox and folder: UIDVALIDITY and the last UID dealt with |
 | `var/fetch-log.jsonl` | `fetch` | every fetch, and every message copied or left (UID, size, content hash, sender domain, verdict) |
 | `var/imports/<time>/` | `import --apply` | the master data files it replaced |
 
 ## Tests
 
-`uv run pytest`: 171 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.
+`uv run pytest`: 177 tests, no key, no network. Scripted models stand in for Claude (`tests/fakes.py`): a careful clerk, a rogue clerk, a lazy clerk, and reader forms per email. `tests/test_llm_requests.py` pushes the real request shapes through the real SDK into a mock transport.

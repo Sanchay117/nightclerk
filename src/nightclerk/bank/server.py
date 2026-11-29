@@ -314,13 +314,15 @@ def create_app(
     fault_modes: tuple[str, ...] = ("before", "after", "slow"),
     slow_seconds: float = 8.0,
 ) -> FastAPI:
-    """tokens maps scope name -> token: agent, kill, admin."""
+    """tokens maps scope name -> token: agent, kill, admin and (optionally) monitor."""
     bank = Bank(db_path, settle_delay, fault_rate, fault_seed, fault_modes, slow_seconds)
     scopes = {
         tokens["agent"]: {"actor": "agent", "scopes": {"payments:create", "payments:read", "account:read"}},
         tokens["kill"]: {"actor": "killswitch", "scopes": {"payments:cancel", "payments:read", "account:read"}},
         tokens["admin"]: {"actor": "admin", "scopes": {"admin", "payments:read", "account:read", "payments:cancel"}},
     }
+    if tokens.get("monitor"):  # read only: the live monitor and `status` watch, they never act
+        scopes[tokens["monitor"]] = {"actor": "monitor", "scopes": {"payments:read", "account:read"}}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

@@ -95,6 +95,8 @@ def describe(ev: dict) -> str:
         return f"reconciled: {d.get('results')}"
     if t == "killed":
         return f"KILLED: {d.get('reason')}"
+    if t == "run_result":
+        return f"run result: {d['status']}, writing the digest"
     if t == "run_end":
         return f"run ended: {d['status']}, cost ${Decimal(str(d['cost_usd'])):.4f}, {d.get('case_status_counts')}"
     return t

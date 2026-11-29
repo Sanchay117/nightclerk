@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -195,8 +196,10 @@ class Runner:
     def run(self) -> dict:
         paths, policy = self.paths, self.policy
         paths.ensure()
-        if killswitch.engaged(paths):
-            raise SystemExit(f"Kill switch is engaged ({killswitch.engaged(paths)}). A person must run `nightclerk kill --reset` first.")
+        if killswitch.engaged(paths):  # exit 2, as for a run the kill switch stopped
+            print(f"Kill switch is engaged ({killswitch.engaged(paths)}). A person must run `nightclerk kill --reset` "
+                  "first.", file=sys.stderr, flush=True)
+            raise SystemExit(2)
         lock = (paths.var / "run.lock").open("w")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -284,6 +287,15 @@ class Runner:
         summary = ctx.finish_summary
         # Digests that never reached her (mail down, say) are listed in the next one that does.
         undelivered = _read_undelivered(paths)
+        counts: dict[str, int] = {}
+        for cid in ctx.cases:
+            st = (ledger.case(cid) or {}).get("status", "?")
+            counts[st] = counts.get(st, 0) + 1
+        result = {"status": status, "cost_usd": llm.spent, "model_calls": llm.calls, "clerk": clerk_result,
+                  "case_status_counts": counts}
+        # Written before the head is taken, so the digest covers the run's result
+        # too; run_end repeats it after the digest email and verify compares them.
+        trace.emit("run_result", **result)
         # The digest leaves the agent's hands by email, so it carries the chain's
         # head: a trace rewritten or cut short later no longer contains it.
         subject, body = digest_mod.build(ctx, status=status, summary=summary, cost=llm.spent,
@@ -305,12 +317,7 @@ class Runner:
                 fh.write(json.dumps({"run_id": run_id, "digest": _shown(digest_path, paths.root),
                                      "subject": subject, "error": digest_error,
                                      "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n")
-        counts: dict[str, int] = {}
-        for cid in ctx.cases:
-            st = (ledger.case(cid) or {}).get("status", "?")
-            counts[st] = counts.get(st, 0) + 1
-        trace.emit("run_end", status=status, cost_usd=llm.spent, model_calls=llm.calls, clerk=clerk_result,
-                   case_status_counts=counts, digest=_shown(digest_path, paths.root))
+        trace.emit("run_end", **result, digest=_shown(digest_path, paths.root))
         ledger.end_run(run_id, status, llm.spent, subject)
         trace.close()
         bank.close()

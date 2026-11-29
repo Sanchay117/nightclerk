@@ -123,6 +123,17 @@ def test_a_changed_iban_needs_a_person_to_confirm_it(setup, tmp_path):
     assert json.loads((data / "vendors.json").read_text())["vendors"][1]["iban"] == "GB33BUKB20201555555555"
 
 
+def test_open_po_totals_are_kept_per_currency():
+    from decimal import Decimal
+
+    from nightclerk.importer import totals
+
+    pos = [{"amount": "1200.00", "currency": "GBP", "status": "open"},
+           {"amount": "300.00", "currency": "USD", "status": "open"},
+           {"amount": "50.00", "currency": "GBP", "status": "closed"}]
+    assert totals(pos) == {"GBP": Decimal("1200.00"), "USD": Decimal("300.00")}
+
+
 def test_the_command_checks_first_and_never_writes_over_the_demo_company(setup, monkeypatch, capsys, tmp_path):
     src, data, _ = setup
     monkeypatch.setattr("nightclerk.cli.load_dotenv", lambda: None)  # this test's settings only, not a local .env
