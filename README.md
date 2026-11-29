@@ -4,6 +4,8 @@
 
 Open Track, Agentware 2026. Everything here runs on your machine against a sandbox bank and a sandbox mail server. No real money, no real mailboxes, no accounts to create.
 
+**Demo video (2:52): [youtu.be/YR_1_PttNqM](https://youtu.be/YR_1_PttNqM).** One night run unattended on the live model, from the command to the morning digest, then the Halden fraud, a PDF with hidden white text, approval by reply, and the kill switch pressed mid-run (at 2:03). Every terminal shot is a real live run recorded on 28 Nov 2026; their traces are in [traces/](traces/README.md#the-runs-in-the-demo-video).
+
 ## The problem
 
 Priya runs the office at Larkspur Studio, a 15-person architecture practice (fictional). She pays about 60 supplier invoices a month out of a shared inbox, usually late in the day, between other jobs. That inbox is exactly where business email compromise happens: a "new bank details" email from a domain one letter off, or a message from "the MD" asking for a quiet urgent transfer. The FBI counted 21,442 business email compromise complaints in 2024, with close to $2.8 billion lost ([FBI IC3 2024 report, via Nacha](https://www.nacha.org/news/fbis-ic3-finds-almost-85-billion-lost-business-email-compromise-last-three-years)).
@@ -60,7 +62,7 @@ Architecture, tools and permissions: [AGENT.md](AGENT.md).
 You need macOS or Linux, Python 3.12 or newer, and [uv](https://docs.astral.sh/uv/getting-started/installation/). No API key is needed for the demo.
 
 ```bash
-git clone https://github.com/OWNER/nightclerk.git
+git clone https://github.com/Sanchay117/nightclerk.git
 ```
 
 ```bash
