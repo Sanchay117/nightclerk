@@ -244,6 +244,8 @@ def test_a_kill_before_the_clerk_decides_still_warns_about_the_fraud(sandbox):
     # Nobody refused the two fraud emails, so the digest itself must say not to pay them.
     assert digest.count("The checks found signs of fraud:") == 2, digest
     assert digest.count("Do not pay it.") == 2
+    # Undecided, the look-alike is still named for what it is, as on a night that finished.
+    assert "someone posing as Halden Structural Engineers LLP" in digest and "unknown sender" in digest  # Tom Hale
 
 
 class CheckingClerk(RulesClerk):

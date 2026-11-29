@@ -62,6 +62,12 @@ def test_demo_and_kill_demo_through_the_cli(sandbox, tmp_path):
 
         s = _cli(env, "run", "--llm", "replay", "--cassette", str(cassette))
         assert s.returncode != 0 and "Kill switch is engaged" in (s.stdout + s.stderr)
+        # Starting afresh is no way round it either: demo and init refuse, and leave the evidence where it is.
+        for again in (("demo", "--llm", "replay", "--cassette", str(cassette)), ("init",)):
+            a = _cli(env, *again)
+            said = a.stdout + a.stderr
+            assert a.returncode != 0 and "kill switch is engaged" in said and "kill --reset" in said, said[-2000:]
+        assert reports[0].exists()
         assert _cli(env, "kill", "--reset").returncode == 0
         v = _cli(env, "verify-trace", "--all")
         assert v.returncode == 0 and "BROKEN" not in v.stdout
@@ -96,7 +102,9 @@ def test_demo_with_her_reply_runs_two_nights(sandbox, tmp_path):
         assert r.returncode == 0, out[-3000:]
         assert "4 paid (£5,908.40), 2 need you, 2 refused as fraud" in flat, out[-3000:]
         assert "Priya Raman replied APPROVE with the code" in flat and "Night 2." in flat
-        assert "1 paid (£456.00), 0 need you, 0 refused as fraud" in flat, out[-3000:]
+        # Brightwire, held on night 1 (over the cap), still needs her on night 2.
+        assert "1 paid (£456.00), 1 need you, 0 refused as fraud" in flat, out[-3000:]
+        assert "Still waiting for you from earlier nights" in flat and "On hold for you: Brightwire" in flat
         assert "Approved by your reply: the invoice from Fernbank Cleaning Services Ltd for £456.00" in flat
         assert flat.count("hash chain intact, ends with run_end") == 2
         assert _cli(env, "demo", "--reply", "approve", "--kill").returncode != 0  # one or the other

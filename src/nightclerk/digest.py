@@ -58,7 +58,8 @@ BANK_CHANGE = {"bank_details_differ_from_master", "bank_details_change_request",
 
 
 def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_path: str, extra: list[str] | None = None,
-          recorded_cost: Decimal | None = None, anchor: tuple[int, str] | None = None) -> tuple[str, str]:
+          recorded_cost: Decimal | None = None, anchor: tuple[int, str] | None = None,
+          undelivered: list[dict] | None = None) -> tuple[str, str]:
     ledger = ctx.ledger
     rows = [ledger.case(cid) for cid in ctx.cases]
     rows = [r for r in rows if r]
@@ -68,11 +69,14 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
     settled_total = sum((Decimal(r["total"]) for r in settled if r["total"]), Decimal("0"))
     needs = [r for r in rows if r["status"] in NEEDS_YOU or r["status"] == "new"]
     fraud = [r for r in rows if r["status"] == "rejected"]
+    # Holds from earlier nights stay on her list until she acts: a night that touched nothing of
+    # hers must not tell her that nothing needs her.
+    earlier = [r for r in ledger.waiting_on_owner(NEEDS_YOU) if r["case_id"] not in ctx.cases]
 
     subject = (
         f"Nightclerk overnight run: {len(settled)} paid ({fmt(settled_total)}), "
         + (f"{len(settling)} still settling, " if settling else "")
-        + f"{len(needs)} need you, {len(fraud)} refused as fraud"
+        + f"{len(needs) + len(earlier)} need you, {len(fraud)} refused as fraud"
     )
     if status != "completed":
         subject = f"[{status.upper()}] " + subject
@@ -87,8 +91,19 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
         out += ["", f"Nightclerk's summary: {summary}"]
     if extra:
         out += [""] + extra
+    if undelivered:
+        out += ["", "## Earlier digests that never reached you", ""]
+        for u in undelivered:
+            out.append(f"- Run `{u.get('run_id', '?')}` ({u.get('at', 'time unknown')}): \"{u.get('subject', '')}\". "
+                       f"The email failed ({u.get('error', 'no reason given')}). It is saved at `{u.get('digest', '?')}`.")
 
     def vendor_name(r: dict) -> str:
+        # A look-alike sender is named as what it is, whether or not the case was decided (a kill
+        # can stop it first): never as the vendor it imitates.
+        rec = ctx.cases.get(r.get("case_id") or "")
+        posing = ledger.vendor(rec.ev.sender.impersonated_vendor_id) if rec else None
+        if posing:
+            return f"someone posing as {posing['name']}"
         v = ledger.vendor(r.get("vendor_id"))
         return v["name"] if v else "unknown sender"
 
@@ -139,6 +154,9 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
             if rec.ev.fraud_signals:  # e.g. the kill stopped the refusal: the warning must still reach her
                 out.append(f"  - The checks found signs of fraud: {', '.join(rec.ev.fraud_signals)}. Do not pay it.")
             call_vendor(rec, r["status"])
+    if earlier:
+        out += ["", "## Still waiting for you from earlier nights", ""]
+        out += [line(r) for r in earlier]
     if fraud:
         out += ["", "## Refused as likely fraud", ""]
         for r in fraud:

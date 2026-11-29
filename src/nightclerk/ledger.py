@@ -231,6 +231,13 @@ class Ledger:
         rows = self.db.execute("SELECT case_id FROM cases WHERE run_id=? ORDER BY created_at, case_id", (run_id,)).fetchall()
         return [self.case(r["case_id"]) for r in rows]  # type: ignore[misc]
 
+    def waiting_on_owner(self, statuses: set[str]) -> list[dict]:
+        """Cases from any run that are still on hold for a person, oldest first."""
+        marks = ",".join("?" * len(statuses))
+        rows = self.db.execute(f"SELECT case_id FROM cases WHERE status IN ({marks}) ORDER BY created_at, case_id",
+                               sorted(statuses)).fetchall()
+        return [self.case(r["case_id"]) for r in rows]  # type: ignore[misc]
+
     def open_cases(self) -> list[dict]:
         rows = self.db.execute("SELECT case_id FROM cases WHERE status='new' ORDER BY created_at").fetchall()
         return [self.case(r["case_id"]) for r in rows]  # type: ignore[misc]

@@ -238,9 +238,19 @@ def cmd_down(args) -> None:
 
 
 # ---- state ----------------------------------------------------------------
+def _refuse_if_killed(paths: Paths) -> None:
+    """A fresh sandbox is no way round the kill switch: once engaged, it stays engaged
+    (the flag, and the bank's freeze) until a person runs `nightclerk kill --reset`."""
+    k = killswitch.engaged(paths)
+    if k:
+        _die(f"the kill switch is engaged ({k.get('reason', k)}). It stays on until a person resets it, "
+             "and starting afresh does not count: run `nightclerk kill --reset`, then try again.")
+
+
 def _init(paths: Paths, quiet: bool = False) -> None:
     from .ledger import Ledger
 
+    _refuse_if_killed(paths)
     paths.ensure()
     sandbox_secrets(create=True)
     policy = load_policy()
@@ -260,8 +270,7 @@ def _init(paths: Paths, quiet: bool = False) -> None:
         if d.exists() and any(d.iterdir()):
             dest.mkdir(parents=True, exist_ok=True)
             shutil.move(str(d), str(dest / d.name))
-    for suffix in ("", "-wal", "-shm"):
-        f = Path(str(paths.ledger_db) + suffix)
+    for f in [Path(str(paths.ledger_db) + s) for s in ("", "-wal", "-shm")] + [paths.undelivered]:
         if f.exists():
             dest.mkdir(parents=True, exist_ok=True)
             shutil.move(str(f), str(dest / f.name))
@@ -433,6 +442,13 @@ def _run_once(paths: Paths, mode: str, cassette: Path | None, model: str | None,
     return runner.run()
 
 
+def _warn_undelivered(result: dict) -> None:
+    """The digest is the office manager's only news of the night: if its email failed, say so loudly."""
+    print(f"WARNING: the morning digest could not be emailed to the office manager ({result.get('digest_error')}). "
+          f"It is saved at {result['digest']}, `nightclerk status` lists it until a later digest gets through, "
+          "and that digest will list it too.", file=sys.stderr, flush=True)
+
+
 def cmd_run(args) -> None:
     paths = get_paths()
     cassette = Path(args.cassette).resolve() if args.cassette else None
@@ -447,6 +463,9 @@ def cmd_run(args) -> None:
     _say(f"digest: {result['digest']}")
     _say(f"trace:  {result['trace']}")
     code = {"completed": 0, "killed": 2}.get(result["status"], 3)
+    if not result.get("digest_emailed", True):
+        _warn_undelivered(result)
+        code = code or 4  # a scheduler sees a failure even when the night itself went fine
     if result["status"] == "killed":
         # Model calls still in flight on reader threads are abandoned, not awaited.
         sys.stdout.flush()
@@ -470,6 +489,8 @@ def cmd_watch(args) -> None:
         result = _run_once(paths, mode, cassette, args.model, args.quiet)
         runs += 1
         _say(f"[{datetime.now().strftime('%H:%M:%S')}] {result['status']}: {result['subject']}")
+        if not result.get("digest_emailed", True):
+            _warn_undelivered(result)
         if result["status"] == "killed" or (args.max_runs and runs >= args.max_runs):
             break
         stop.wait(args.every)
@@ -632,6 +653,10 @@ def cmd_status(args) -> None:
         _say(f"{name:5} {'up' if _healthy(name) else 'down'}" + (f" (pid {pid})" if pid else ""))
     k = killswitch.engaged(paths)
     _say(f"kill  {'ENGAGED: ' + str(k) if k else 'armed (not engaged)'}")
+    from .runner import _read_undelivered
+
+    for u in _read_undelivered(paths):
+        _say(f"digest NOT emailed: run {u.get('run_id')} at {u.get('at')} ({u.get('error')}); saved at {u.get('digest')}")
     if paths.agent_pid.exists():
         _say(f"agent running, pid {paths.agent_pid.read_text().strip()}")
     if not paths.ledger_db.exists():
@@ -676,6 +701,7 @@ def cmd_demo(args) -> None:
         _die(f"no scenario {args.scenario} in {paths.root / 'scenarios'}")
     if args.reply and args.kill:
         _die("--reply runs a second night after the first; it cannot follow a killed night. Use one or the other.")
+    _refuse_if_killed(paths)
     cassette = Path(args.cassette).resolve() if args.cassette else scn / "cassette.jsonl"
     mode = _llm_mode(args, cassette)
     if mode == "record":

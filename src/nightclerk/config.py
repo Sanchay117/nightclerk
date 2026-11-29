@@ -77,6 +77,11 @@ class Paths:
         return self.var / "agent.pid"
 
     @property
+    def undelivered(self) -> Path:
+        """Digests whose email failed, one JSON line each, until a later digest reaches her."""
+        return self.var / "undelivered-digests.jsonl"
+
+    @property
     def secrets_file(self) -> Path:
         return self.var / "sandbox-secrets.json"
 

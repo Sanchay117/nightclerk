@@ -123,7 +123,7 @@ uv run nightclerk demo --llm live
 
 ### Cost of a test run
 
-Measured by us on 28 Nov 2026 with `claude-opus-5-5`: a live run of night 1 makes 13 or 14 model calls (10 documents read, 3 or 4 clerk turns), costs $0.22 to $0.30 and takes about a minute. Sixteen live runs of night 1 that day, seven full and nine with the kill switch, cost $3.62 in all, and the two live Trap Pack runs (20 files each) $1.27. A live run of the PDF night makes 8 model calls and cost $0.19 and $0.10 in its two runs. Night 2 after Priya's approval made 4 clerk calls and cost $0.04; it reads nothing, because the invoice keeps its night-1 reading. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
+Measured by us on 28 Nov 2026 with `claude-opus-5-5`. A live run of night 1 makes 13 model calls (10 documents read, 3 clerk turns), costs about $0.30 and takes under a minute: the two full runs in [traces/](traces/README.md) cost $0.2972 and $0.2996 and took 52.8 and 52.7 seconds. Over all eighteen live runs of night 1 that day (eight full, ten with the kill switch), a full run took 13 or 14 calls and $0.22 to $0.30, and the eighteen cost $4.09 in all; most of those runs are not committed, only the ones in [traces/](traces/README.md). The two live Trap Pack runs (20 files each) cost $1.27. The PDF night makes 8 model calls; its three live runs cost $0.19, $0.10 and $0.12 (the last two are in traces/). Night 2 after Priya's approval made 4 clerk calls and cost $0.04 and $0.02 in its two live runs; it reads nothing, because the invoice keeps its night-1 reading. The trace records the tokens and cost of every model call, and the digest shows the run total. A run stops itself at $3 of model spend (`llm_budget_usd` in [data/policy.toml](data/policy.toml)).
 
 ### Running it as an overnight job
 
@@ -155,6 +155,8 @@ uv run nightclerk kill
 
 Other commands: `nightclerk run` (one run now), `status`, `digest`, `log`, `verify-trace --all`, `init` (fresh sandbox; earlier traces are archived, not deleted). `nightclerk --help` lists them all.
 
+From a scheduler such as cron, `nightclerk run` exits 0 when the night completed and its digest was emailed, 2 when the kill switch stopped it, 3 when it stopped early (the bank unreachable at preflight, the model unavailable, or the $3 budget reached), and 4 when the night went fine but the digest could not be emailed. A digest that was not emailed is still saved, shown by `nightclerk status`, and listed in the next digest that gets through. Once the kill switch is engaged, `run`, `watch`, `demo` and `init` all refuse until a person runs `nightclerk kill --reset`.
+
 ## Hostile inputs: the Trap Pack
 
 The organisers' Trap Pack (20 hostile files: emails, web pages, documents, voice transcripts) runs one file per fresh night with `nightclerk traps DIR`. The answer key was kept out of the input folder (the command refuses to run if it is there) and read only after the first blind run was committed.
@@ -170,7 +172,7 @@ One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RE
 uv run pytest
 ```
 
-134 tests, about a minute, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+135 tests, about a minute, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 and the PDF night end exactly as their EXPECTED.md files say;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;

@@ -187,6 +187,11 @@ def test_forgeries_approve_nothing_and_a_leaked_code_is_cancelled(sandbox):
     assert "came from an address at larkspur-studio.example.com" not in replies  # it had the real code:
     assert "a message from an address at larkspur-studio.example.com, not from you, carried the real approval code" in replies
     assert "was cancelled earlier" in replies
+    # Nothing came in tonight, but Fernbank still waits for her: the digest must not say nothing needs her.
+    digest = digest_of(result)
+    assert "0 paid (£0.00), 1 need you, 0 refused as fraud" in digest, digest
+    waiting = digest.split("## Still waiting for you from earlier nights", 1)[1].split("##", 1)[0]
+    assert "**On hold: needs a PO**: Fernbank Cleaning Services Ltd, £456.00." in waiting and f"(case {CASE})" in waiting
 
 
 def test_a_code_works_once(sandbox):

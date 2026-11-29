@@ -20,6 +20,7 @@ cleanly, with a digest that says what happened and what was left undone.
 from __future__ import annotations
 
 import fcntl
+import json
 import mailbox
 import os
 import re
@@ -54,6 +55,19 @@ def _shown(path: str | Path, root: Path) -> str:
     trace names no home folder. The ledger keeps the full path it needs to resume a case."""
     p = Path(path)
     return str(p.relative_to(root)) if p.is_absolute() and p.is_relative_to(root) else str(p)
+
+
+def _read_undelivered(paths: Paths) -> list[dict]:
+    """Earlier digests whose email failed, oldest first (an unreadable line is skipped, not fatal)."""
+    if not paths.undelivered.exists():
+        return []
+    out = []
+    for line in paths.undelivered.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
 
 
 def new_run_id() -> str:
@@ -266,19 +280,29 @@ class Runner:
         finally:
             signal.signal(signal.SIGTERM, old)
         summary = ctx.finish_summary
+        # Digests that never reached her (mail down, say) are listed in the next one that does.
+        undelivered = _read_undelivered(paths)
         # The digest leaves the agent's hands by email, so it carries the chain's
         # head: a trace rewritten or cut short later no longer contains it.
         subject, body = digest_mod.build(ctx, status=status, summary=summary, cost=llm.spent,
                                          recorded_cost=llm.recorded_cost if self.llm_mode == "replay" else None,
                                          trace_path=_shown(trace_path, paths.root),
-                                         extra=extra, anchor=trace.head())
+                                         extra=extra, anchor=trace.head(), undelivered=undelivered)
         digest_path = paths.digests / f"{run_id}.md"
         digest_path.write_text(body, encoding="utf-8")
+        digest_error = None
         try:
             outbox.max_per_run += 1  # the digest always goes out
             outbox.send(kind="morning_digest", to=policy.owner_email, subject=subject, body=body)
+            paths.undelivered.unlink(missing_ok=True)  # every earlier one was listed in this one
         except (OutboundBlocked, OSError) as e:
-            trace.emit("digest_email_failed", error=str(e))
+            digest_error = str(e)
+            trace.emit("digest_email_failed", error=digest_error)
+            # Kept until a digest gets through; `nightclerk status` shows it, and `run` exits 4.
+            with paths.undelivered.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"run_id": run_id, "digest": _shown(digest_path, paths.root),
+                                     "subject": subject, "error": digest_error,
+                                     "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n")
         counts: dict[str, int] = {}
         for cid in ctx.cases:
             st = (ledger.case(cid) or {}).get("status", "?")
@@ -291,7 +315,8 @@ class Runner:
         if paths.agent_pid.exists() and paths.agent_pid.read_text().strip() == str(os.getpid()):
             paths.agent_pid.unlink()
         return {"run_id": run_id, "status": status, "trace": str(trace_path), "digest": str(digest_path),
-                "cost_usd": str(llm.spent), "counts": counts, "subject": subject}
+                "cost_usd": str(llm.spent), "counts": counts, "subject": subject,
+                "digest_emailed": digest_error is None, "digest_error": digest_error}
 
     # ---- steps -------------------------------------------------------
     def _preflight(self, ctx: RunContext) -> None:
