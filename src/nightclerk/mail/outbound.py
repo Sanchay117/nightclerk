@@ -9,6 +9,7 @@ become a recipient. Every message says it was written by an automated agent.
 from __future__ import annotations
 
 import smtplib
+import ssl
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid
 from datetime import datetime, timezone
@@ -39,7 +40,12 @@ class Outbox:
         max_per_run: int,
         trace: Trace,
         dry_run: bool = False,
+        relay=None,
+        staff: set[str] | None = None,
     ):
+        self.relay = relay  # config.Relay, or None: everything goes to the sandbox mail server
+        self.staff = {a.lower() for a in staff or set()}
+        self.routes: dict[str, str] = {}  # message id -> "relay" or "sandbox" (kept apart from what tools return)
         self.smtp = smtp
         self.sender = sender
         self.company = company
@@ -77,9 +83,11 @@ class Outbox:
         msg.set_content(body + DISCLOSURE.format(company=self.company, phone=self.phone))
         logged = body.replace(secret, "[one-time code, not recorded]") if secret else body
         rec = {"kind": kind, "to": to, "subject": subject, "case_id": case_id, "message_id": msg["Message-ID"], "body": logged}
+        # Only an address already allowed above can reach this point, relay or not.
+        real = self.relay is not None and (self.relay.to == "all" or to in self.staff)
         with critical():  # sent and recorded, or neither
             if not self.dry_run:
-                s = smtplib.SMTP(*self.smtp, timeout=10)
+                s = self._connect() if real else smtplib.SMTP(*self.smtp, timeout=10)
                 try:
                     s.send_message(msg)
                 finally:
@@ -89,5 +97,17 @@ class Outbox:
                         s.close()
             self.sent += 1
             self.log.append(rec)
-            self.trace.emit("email_sent", **rec)
+            self.routes[rec["message_id"]] = "relay" if real else "sandbox"
+            self.trace.emit("email_sent", **rec, via=self.routes[rec["message_id"]])
         return rec
+
+    def _connect(self) -> smtplib.SMTP:
+        r = self.relay
+        if r.tls == "ssl":
+            s = smtplib.SMTP_SSL(r.host, r.port, timeout=r.timeout, context=ssl.create_default_context())
+        else:
+            s = smtplib.SMTP(r.host, r.port, timeout=r.timeout)
+            if r.tls == "starttls":
+                s.starttls(context=ssl.create_default_context())
+        s.login(r.user, r.password)
+        return s

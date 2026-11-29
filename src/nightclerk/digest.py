@@ -44,6 +44,18 @@ REPLY_SAYS = {
                                      "the real approval code for {what}. Nothing was approved, and that code no longer "
                                      "works: someone else has seen the request. The invoice stays on hold; pay it by "
                                      "hand if it is genuine.",
+    "not_authenticated": "**Nothing approved**: a reply in your name about {what} arrived, but your mail server did not "
+                         "confirm it came from your mailbox (no SPF, DKIM or DMARC pass). If you sent it, reply again "
+                         "from your usual account; the code still works.",
+    "failed_authentication_code_cancelled": "**Refused, and the code cancelled**: a reply in your name carried the real "
+                                            "code for {what}, but your mail server says it did not come from your "
+                                            "mailbox (authentication failed). Someone else has the code, so it no "
+                                            "longer works. The invoice stays on hold; pay it by hand if it is genuine.",
+}
+# Failed checks a person should hear about in plain words, under the case.
+CHECK_SAYS = {
+    "sender_authenticated": "The mail server could not confirm this email came from the domain it claims (SPF, "
+                            "DKIM and DMARC did not pass). Confirm with the sender, on the number on file, before paying.",
 }
 # Tool calls with an effect outside the ledger. If the kill switch stopped one before it started,
 # the digest says so, because the clerk's own note may already describe it as done.
@@ -153,6 +165,7 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
             rec = ctx.cases[r["case_id"]]
             if rec.ev.fraud_signals:  # e.g. the kill stopped the refusal: the warning must still reach her
                 out.append(f"  - The checks found signs of fraud: {', '.join(rec.ev.fraud_signals)}. Do not pay it.")
+            out += [f"  - {CHECK_SAYS[c]}" for c in rec.ev.failed() if c in CHECK_SAYS]
             call_vendor(rec, r["status"])
     if earlier:
         out += ["", "## Still waiting for you from earlier nights", ""]
@@ -177,7 +190,11 @@ def build(ctx: RunContext, *, status: str, summary: str, cost: Decimal, trace_pa
     if ctx.outbox.log:
         out += ["", "## Emails Nightclerk sent", ""]
         for m in ctx.outbox.log:
-            out.append(f"- {m['kind'].replace('_', ' ')} to {m['to']}: {m['subject']}")
+            where = ""
+            if ctx.outbox.relay is not None:  # a real deployment: say which went out for real
+                where = (" (sent by your mail server)" if ctx.outbox.routes.get(m["message_id"]) == "relay"
+                         else " (kept in the sandbox, not sent: NIGHTCLERK_RELAY_TO=staff)")
+            out.append(f"- {m['kind'].replace('_', ' ')} to {m['to']}: {m['subject']}{where}")
 
     out += ["", "## The documents (untrusted: from the senders, summarised by the reader model)", ""]
     for cid, rec in ctx.cases.items():

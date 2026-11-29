@@ -38,7 +38,7 @@ from . import digest as digest_mod
 from . import interrupt, killswitch
 from .bank.client import BankClient, BankError
 from .clerk import run_clerk
-from .config import Paths, Policy, bank_url, sandbox_secrets, smtp_addr
+from .config import Paths, Policy, bank_url, relay_settings, sandbox_secrets, smtp_addr
 from .ledger import Ledger
 from .llm import LLM, BudgetExceeded, Killed, ModelUnavailable
 from .mail.outbound import OutboundBlocked, Outbox
@@ -226,9 +226,11 @@ class Runner:
         secrets = sandbox_secrets()
         ledger = Ledger(paths.ledger_db)
         bank = BankClient(bank_url(), secrets.agent)
-        allowed = {s["email"] for s in ledger.staff()} | {v["contact_email"] for v in ledger.vendors()}
+        staff = {s["email"] for s in ledger.staff()}
+        allowed = staff | {v["contact_email"] for v in ledger.vendors()}
         outbox = Outbox(smtp=smtp_addr(), sender=policy.ap_mailbox, company=policy.company_name, phone=policy.owner_phone,
-                        allowed=allowed, max_per_run=policy.max_outbound_per_run, trace=trace)
+                        allowed=allowed, max_per_run=policy.max_outbound_per_run, trace=trace,
+                        relay=relay_settings(), staff=staff)
         ctx = RunContext(run_id=run_id, policy=policy, ledger=ledger, bank=bank, outbox=outbox, trace=trace,
                          kill_check=self.kill_check)
         llm = self.llm_factory(mode=self.llm_mode, trace=trace, budget_usd=policy.llm_budget_usd, kill_check=self.kill_check,

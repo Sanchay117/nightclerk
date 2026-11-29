@@ -20,7 +20,9 @@ message from anyone else is cancelled, because someone else has seen it.
 
 What this cannot see: the sandbox mail server does not check SPF, DKIM or DMARC, so the
 From check alone does not prove who sent a reply. The code does: only the office
-manager's mailbox ever received it, and the trace, digest and model never see it.
+manager's mailbox ever received it, and the trace, digest and model never see it. A reply
+fetched from a real mailbox (`nightclerk fetch`) also carries that mailbox server's verdict,
+and approves nothing unless the verdict is pass.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from email.utils import getaddresses
 
 from .config import Policy
 from .ledger import Ledger
+from .parse import fetched_auth
 
 # Crockford's base32: no I, L, O or U, so a code read aloud or retyped is hard to get wrong.
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -75,6 +78,7 @@ class Reply:
     command: str | None  # "approve", "refuse" or None
     code: str | None  # normalised; kept in memory only, never logged
     answers_our_request: bool  # In-Reply-To or References names a request Nightclerk sent
+    sender_auth: str | None = None  # the mailbox server's SPF/DKIM/DMARC verdict, on fetched mail only
 
 
 def _first_line(text: str) -> str | None:
@@ -109,7 +113,9 @@ def classify(raw: bytes, sha256: str, our_message_ids: set[str]) -> Reply | None
     answers = bool(refs & our_message_ids)
     if command is None and not answers:
         return None
-    return Reply(sha256=sha256, from_addr=from_addr, command=command, code=code, answers_our_request=answers)
+    auth, forged = fetched_auth(raw)
+    return Reply(sha256=sha256, from_addr=from_addr, command=command, code=code, answers_our_request=answers,
+                 sender_auth="fail" if forged else auth)
 
 
 def handle(r: Reply, ledger: Ledger, policy: Policy, *, run_id: str, stored_path: str,
@@ -128,6 +134,14 @@ def handle(r: Reply, ledger: Ledger, policy: Policy, *, run_id: str, stored_path
     if not from_owner:
         # Someone else is using a real code: it leaked, so a live one is cancelled.
         outcome, action = ("not_from_owner_code_cancelled", "cancel") if a and a["status"] == "live" else ("not_from_owner", None)
+    elif r.sender_auth not in (None, "pass"):
+        # Her address, but her mail server did not confirm it was her: nothing approved. A clear
+        # fail with a real code means someone else has the code, so it is cancelled; no verdict
+        # at all (some servers write none) leaves it live, so a genuine reply does not burn it.
+        if r.sender_auth == "fail" and a and a["status"] == "live":
+            outcome, action = "failed_authentication_code_cancelled", "cancel"
+        else:
+            outcome = "not_authenticated"
     elif r.command is None:
         outcome = "unclear"
     elif a is None:

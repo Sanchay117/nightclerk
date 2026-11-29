@@ -47,10 +47,16 @@ def load_dotenv(path: Path | None = None) -> None:
 class Paths:
     root: Path
     var: Path
+    data_dir: Path | None = None  # NIGHTCLERK_DATA: your own company's policy and records
 
     @property
     def data(self) -> Path:
-        return self.root / "data"
+        return self.data_dir or self.root / "data"
+
+    @property
+    def sample_data(self) -> bool:
+        """True when running on the fictional company in the repo's data/ (the demo's)."""
+        return self.data.resolve() == (self.root / "data").resolve()
 
     @property
     def mail(self) -> Path:
@@ -109,7 +115,8 @@ class Paths:
 def get_paths() -> Paths:
     root = project_root()
     var = Path(os.environ.get("NIGHTCLERK_VAR", root / "var")).resolve()
-    return Paths(root=root, var=var)
+    data = os.environ.get("NIGHTCLERK_DATA")
+    return Paths(root=root, var=var, data_dir=(root / data).resolve() if data else None)
 
 
 @dataclass(frozen=True)
@@ -206,3 +213,40 @@ def smtp_addr() -> tuple[str, int]:
     host = env("NIGHTCLERK_SMTP_HOST", SMTP_HOST_DEFAULT) or SMTP_HOST_DEFAULT
     port = int(env("NIGHTCLERK_SMTP_PORT", str(SMTP_PORT_DEFAULT)) or SMTP_PORT_DEFAULT)
     return host, port
+
+
+@dataclass(frozen=True)
+class Relay:
+    """A real outgoing mail server, for a deployment on your own mailbox. Without one, every
+    email Nightclerk writes goes to the sandbox mail server and stays on this machine.
+
+    to = "staff" (the default): only mail to your own staff goes out for real (the digest,
+    alerts, PO requests); notices to vendors still go to the sandbox. "all": vendors too.
+    The allowlist does not change either way: only addresses on file, 10 per run."""
+
+    host: str
+    port: int
+    user: str
+    password: str = field(repr=False)
+    tls: str = "starttls"  # starttls | ssl (none only for a server on this machine, for tests)
+    to: str = "staff"
+    timeout: float = 20.0
+
+
+def relay_settings() -> Relay | None:
+    host = env("NIGHTCLERK_RELAY_HOST")
+    if not host:
+        return None
+    user, password = env("NIGHTCLERK_RELAY_USER"), env("NIGHTCLERK_RELAY_PASSWORD")
+    if not user or not password:
+        raise ValueError("NIGHTCLERK_RELAY_HOST is set, so NIGHTCLERK_RELAY_USER and NIGHTCLERK_RELAY_PASSWORD "
+                         "must be set too (see .env.example)")
+    tls = (env("NIGHTCLERK_RELAY_TLS", "starttls") or "starttls").lower()
+    if tls not in ("starttls", "ssl", "none") or (tls == "none" and host not in ("127.0.0.1", "localhost", "::1")):
+        raise ValueError("NIGHTCLERK_RELAY_TLS must be starttls or ssl (none only for a server on this machine)")
+    to = (env("NIGHTCLERK_RELAY_TO", "staff") or "staff").lower()
+    if to not in ("staff", "all"):
+        raise ValueError("NIGHTCLERK_RELAY_TO must be staff or all")
+    port = int(env("NIGHTCLERK_RELAY_PORT") or (465 if tls == "ssl" else 587))
+    timeout = float(env("NIGHTCLERK_RELAY_TIMEOUT") or 20)
+    return Relay(host=host, port=port, user=user, password=password, tls=tls, to=to, timeout=timeout)

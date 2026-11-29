@@ -8,8 +8,10 @@
   nightclerk init                 fresh sandbox: ledger seeded, bank reset, inbox empty
   nightclerk send FILE.eml ...    deliver mail to the AP inbox over SMTP
   nightclerk drop FILE ...        put documents in the drop folder
+  nightclerk fetch [--since DATE] copy new mail from a real mailbox (IMAP, read-only) into the AP inbox
+  nightclerk import DIR           load vendors and purchase orders from CSV exports
   nightclerk run                  one overnight run, now
-  nightclerk watch --every 900    keep running, every 15 minutes, until killed
+  nightclerk watch --every 900    keep running, every 15 minutes, until killed (--fetch: fetch first)
   nightclerk monitor              live view of the current run
   nightclerk kill [--reset]       stop everything now (or allow runs again)
   nightclerk status               services, kill switch, last run, payments
@@ -247,6 +249,27 @@ def _refuse_if_killed(paths: Paths) -> None:
              "and starting afresh does not count: run `nightclerk kill --reset`, then try again.")
 
 
+def _refuse_unless_sample(paths: Paths, what: str) -> None:
+    """The demo and the trap pack run the fictional company in data/ and start a fresh sandbox
+    each night, which would archive a real deployment's ledger and empty its inbox."""
+    if not paths.sample_data:
+        _die(f"`nightclerk {what}` runs the sample company in data/ and starts a fresh sandbox, which would archive "
+             f"the ledger in {paths.var} and empty its inbox. NIGHTCLERK_DATA is set to {paths.data}: run {what} from "
+             "a separate clone, or without NIGHTCLERK_DATA and NIGHTCLERK_VAR.")
+    if os.environ.get("NIGHTCLERK_RELAY_HOST"):
+        _die(f"`nightclerk {what}` would send the sample company's emails through your real mail server "
+             "(NIGHTCLERK_RELAY_HOST is set). Run it from a separate clone, or without the relay settings.")
+
+
+def _check_relay() -> None:
+    from .config import relay_settings
+
+    try:
+        relay_settings()
+    except ValueError as e:
+        _die(str(e))
+
+
 def _init(paths: Paths, quiet: bool = False) -> None:
     from .ledger import Ledger
 
@@ -270,7 +293,9 @@ def _init(paths: Paths, quiet: bool = False) -> None:
         if d.exists() and any(d.iterdir()):
             dest.mkdir(parents=True, exist_ok=True)
             shutil.move(str(d), str(dest / d.name))
-    for f in [Path(str(paths.ledger_db) + s) for s in ("", "-wal", "-shm")] + [paths.undelivered]:
+    # The real mailbox's starting point goes too: the next fetch sets a new one (or use --since).
+    fetch_files = [paths.var / "imap-state.json", paths.var / "fetch-log.jsonl"]
+    for f in [Path(str(paths.ledger_db) + s) for s in ("", "-wal", "-shm")] + [paths.undelivered] + fetch_files:
         if f.exists():
             dest.mkdir(parents=True, exist_ok=True)
             shutil.move(str(f), str(dest / f.name))
@@ -345,6 +370,77 @@ def cmd_drop(args) -> None:
     for f in map(Path, args.files):
         shutil.copy2(f, paths.drop / f.name)
         _say(f"dropped {f.name}")
+
+
+def _fetch(paths: Paths, since: str | None = None, check_only: bool = False) -> dict:
+    from datetime import date
+
+    from .fetch import FetchError, fetch, settings_from_env
+
+    try:
+        day = date.fromisoformat(since) if since else None
+    except ValueError:
+        _die(f"--since takes a date like 2026-11-25, not {since!r}")
+    try:
+        return fetch(paths, settings_from_env(), since=day, check_only=check_only)
+    except FetchError as e:
+        _die(str(e))
+
+
+def cmd_fetch(args) -> None:
+    """Copy new mail from a real mailbox into the AP inbox. Reads only; see fetch.py."""
+    paths = get_paths()
+    _refuse_if_killed(paths)  # stopped means stopped: nothing new comes in either
+    paths.ensure()
+    for line in _fetch(paths, args.since, args.check)["lines"]:
+        _say(line)
+
+
+def cmd_import(args) -> None:
+    """Vendors and purchase orders from CSV exports. Checks everything; writes only with --apply."""
+    from .importer import apply, plan, total
+
+    paths = get_paths()
+    src = Path(args.dir).resolve()
+    if not src.is_dir():
+        _die(f"not a folder: {src}")
+    policy = load_policy()
+    rep = plan(src, paths.data, policy)
+    shown = paths.data.relative_to(paths.root) if paths.data.is_relative_to(paths.root) else paths.data
+    if rep.vendors is not None:
+        _say(f"vendors.csv: {len(rep.vendors)} vendors")
+    if rep.pos is not None:
+        n_open = sum(1 for p in rep.pos if p["status"] == "open")
+        _say(f"purchase_orders.csv: {len(rep.pos)} purchase orders, {n_open} open, "
+             f"{total(rep.pos):,.2f} {policy.base_currency} approved and open")
+    for e in rep.errors:
+        _say(f"  ERROR {e}")
+    for w in rep.warnings:
+        _say(f"  note  {w}")
+    for b in rep.bank_changes:
+        _say(f"  BANK DETAILS CHANGE {b}")
+    for c in rep.changes:
+        _say(f"  {c}")
+    if rep.errors:
+        _die(f"{len(rep.errors)} error{'' if len(rep.errors) == 1 else 's'}: nothing written. Fix the CSV and run again.")
+    if rep.bank_changes:
+        _say("A change of bank details is the commonest invoice fraud. Confirm each one with the vendor by phone, "
+             "on the number you already had, before applying it.")
+    if not args.apply:
+        _say(f"Checked; nothing written. Run again with --apply to write them to {shown}/.")
+        return
+    if paths.sample_data:
+        _die("not written: data/ holds the sample company the demo replays. Make a folder for your own company "
+             "first (`cp -r data mydata`, then edit mydata/policy.toml and mydata/staff.json), set "
+             "NIGHTCLERK_DATA=mydata in .env, and run the import again.")
+    try:
+        apply(rep, src, paths.data, paths.var / "imports", bank_changes_confirmed=args.bank_changes_confirmed)
+    except PermissionError:
+        _die("not written: the import changes bank details. After confirming them by phone, run again with "
+             "--apply --bank-changes-confirmed.")
+    for w in rep.written:
+        _say(f"wrote {w}")
+    _say("Run `nightclerk init` to load them into a fresh ledger (the current one is archived, not deleted).")
 
 
 # ---- the office manager's reply (for the demo and tests) ------------------
@@ -453,6 +549,7 @@ def cmd_run(args) -> None:
     paths = get_paths()
     cassette = Path(args.cassette).resolve() if args.cassette else None
     mode = _llm_mode(args, cassette)
+    _check_relay()
     if mode == "record":
         _fresh_cassette(cassette)
     if not _bank_up():
@@ -478,6 +575,7 @@ def cmd_watch(args) -> None:
     paths = get_paths()
     cassette = Path(args.cassette).resolve() if args.cassette else None
     mode = _llm_mode(args, cassette)
+    _check_relay()
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     runs = 0
@@ -486,6 +584,15 @@ def cmd_watch(args) -> None:
         if killswitch.engaged(paths):
             _say(f"kill switch engaged ({killswitch.engaged(paths)}); not starting another run.")
             raise SystemExit(2)
+        if args.fetch:
+            from .fetch import FetchError, fetch, settings_from_env
+
+            try:  # a mailbox that is down must not stop the night: what is already in the inbox still runs
+                for line in fetch(paths, settings_from_env())["lines"][1:]:
+                    _say(f"fetch: {line}")
+            except FetchError as e:
+                print(f"WARNING: fetch failed ({e}); running on what is already in the AP inbox.",
+                      file=sys.stderr, flush=True)
         result = _run_once(paths, mode, cassette, args.model, args.quiet)
         runs += 1
         _say(f"[{datetime.now().strftime('%H:%M:%S')}] {result['status']}: {result['subject']}")
@@ -659,6 +766,10 @@ def cmd_status(args) -> None:
         _say(f"digest NOT emailed: run {u.get('run_id')} at {u.get('at')} ({u.get('error')}); saved at {u.get('digest')}")
     if paths.agent_pid.exists():
         _say(f"agent running, pid {paths.agent_pid.read_text().strip()}")
+    from .fetch import describe_state
+
+    for line in describe_state(paths):
+        _say(f"fetch {line}")
     if not paths.ledger_db.exists():
         _say("ledger: not initialised (run `nightclerk init`)")
         return
@@ -701,6 +812,7 @@ def cmd_demo(args) -> None:
         _die(f"no scenario {args.scenario} in {paths.root / 'scenarios'}")
     if args.reply and args.kill:
         _die("--reply runs a second night after the first; it cannot follow a killed night. Use one or the other.")
+    _refuse_unless_sample(paths, "demo")
     _refuse_if_killed(paths)
     cassette = Path(args.cassette).resolve() if args.cassette else scn / "cassette.jsonl"
     mode = _llm_mode(args, cassette)
@@ -829,6 +941,7 @@ def cmd_traps(args) -> None:
     from .traps import run_traps
 
     paths = get_paths()
+    _refuse_unless_sample(paths, "traps")
     src = Path(args.dir).resolve()
     if not src.is_dir():
         _die(f"not a directory: {src}")
@@ -883,7 +996,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--every", type=int, default=900, help="seconds between runs (default 900)")
     p.add_argument("--max-runs", type=int, default=0)
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--fetch", action="store_true", help="before each run, fetch new mail from the real mailbox in .env")
     p.set_defaults(fn=cmd_watch)
+
+    p = sp.add_parser("fetch", help="copy new mail from a real mailbox (IMAP, read-only) into the AP inbox")
+    p.add_argument("--since", metavar="YYYY-MM-DD",
+                   help="take mail that arrived on or after this date. Without it, the first fetch from a mailbox "
+                        "copies nothing and only sets a starting point, so old invoices are never paid by surprise")
+    p.add_argument("--check", action="store_true", help="log in and look, copy nothing (to test the settings)")
+    p.set_defaults(fn=cmd_fetch)
+    p = sp.add_parser("import", help="load vendors and purchase orders from CSV exports into your data folder")
+    p.add_argument("dir", help="a folder holding vendors.csv and/or purchase_orders.csv")
+    p.add_argument("--apply", action="store_true",
+                   help="write vendors.json and purchase_orders.json in the NIGHTCLERK_DATA folder (the old ones are "
+                        "kept in var/imports/). Without it, only check the files and show what would change")
+    p.add_argument("--bank-changes-confirmed", action="store_true",
+                   help="allow --apply to change a vendor's bank details, once confirmed by phone")
+    p.set_defaults(fn=cmd_import)
 
     p = sp.add_parser("monitor", help="live view of the current run")
     p.add_argument("--exit-on-end", action="store_true")

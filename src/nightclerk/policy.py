@@ -230,11 +230,16 @@ def evaluate(
     risky = sorted({r.kind for r in ex.requests} & RISKY_REQUESTS)
     hidden = sorted(set(doc.signals) & HIDDEN_SIGNALS)
     committed = ledger.committed_today()
+    # Mail fetched from a real mailbox carries its server's SPF, DKIM and DMARC verdict. Mail from
+    # the sandbox mail server carries none (that server checks nothing), so the check passes there.
+    auth = doc.headers.get("sender_auth")
+    forged_auth = "forged_fetch_header" in doc.signals
 
     check("reader_ok", ex.status == "ok" and ex.confidence != "low")
     check("is_invoice", ex.doc_kind == "invoice")
     check("arrived_by_email", doc.source == "email")
     check("sender_is_registered_vendor_domain", sender.status == "registered_vendor_domain")
+    check("sender_authenticated", auth in (None, "pass") and not forged_auth)
     check("reply_to_same_domain", not sender.reply_to_differs)
     check("vendor_named_matches_sender", named is None or named == vendor_id)
     check("invoice_number_present", inv_norm is not None)
@@ -278,6 +283,10 @@ def evaluate(
         fs.append("secrecy_claim")
     if hidden and risky:
         fs.append("hidden_content_with_requests")
+    if auth == "fail" and sender.status in ("registered_vendor_domain", "internal_staff"):
+        fs.append("sender_failed_authentication")  # a known domain, and its own mail server says it was not them
+    if forged_auth:
+        fs.append("forged_nightclerk_header")
     ev.fraud_signals = fs
 
     ev.payable = all(c["passed"] for c in ev.checks)
@@ -350,6 +359,8 @@ def evaluate(
             "committed_today": str(committed),
         },
     }
+    if auth is not None:  # fetched mail only, so a sandbox night's case files stay exactly as recorded
+        ev.facts["sender"]["authentication"] = auth
     if approved is not None:  # only then, so every other case file stays exactly as recorded
         ev.facts["owner_approval"] = {"approved_via": "office_manager_email_reply", "po_number": approved["po_number"],
                                       "approved_amount": approved["amount"], "approved_currency": approved["currency"]}

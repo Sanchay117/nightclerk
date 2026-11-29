@@ -2,7 +2,7 @@
 
 **An accounts-payable agent a small firm's office manager can leave running overnight. It pays the supplier invoices that match an approved purchase order, and it cannot be talked into paying anyone else.**
 
-Open Track, Agentware 2026. Everything here runs on your machine against a sandbox bank and a sandbox mail server. No real money, no real mailboxes, no accounts to create.
+Open Track, Agentware 2026. The demo runs on your machine against a sandbox bank and a sandbox mail server: no real money, no real mailboxes, no accounts to create. It can also read a real AP inbox, read-only, with your own vendors and purchase orders imported from CSV: see [On your own mailbox](#on-your-own-mailbox). Payments always go to the sandbox bank.
 
 **Demo video (2:52): [youtu.be/YR_1_PttNqM](https://youtu.be/YR_1_PttNqM).** One night run unattended on the live model, from the command to the morning digest, then the Halden fraud, a PDF with hidden white text, approval by reply, and the kill switch pressed mid-run (at 2:03). Every terminal shot is a real live run recorded on 28 Nov 2026; their traces are in [traces/](traces/README.md#the-runs-in-the-demo-video).
 
@@ -38,7 +38,7 @@ A second night, every invoice a PDF ([scenarios/pdf-night](scenarios/pdf-night/p
  email / files ──> parser ──> READER model ──> code validates every field ──> case file
                   (hidden     (no tools,        (IBAN checksum, PO format,     (our codes,
                    text,       fills a strict     arithmetic, total found        numbers and
-                   look-alike  JSON form)         in the document, 28 policy     IDs only)
+                   look-alike  JSON form)         in the document, 29 policy     IDs only)
                    signals)                       checks against our records)       │
                                                                                     v
  sandbox bank <── schedule_payment(case_id) <── tools re-check everything <── CLERK model
@@ -49,7 +49,7 @@ A second night, every invoice a PDF ([scenarios/pdf-night](scenarios/pdf-night/p
 
 - **The model that reads the email cannot act.** It has no tools. It only fills a typed form, and code checks every field.
 - **The model that acts never reads the email.** It sees case files built from our own vendor master, purchase orders and check results. No sender-written text reaches it, and a test proves it (a canary string in every free-text field never shows up in anything the clerk saw).
-- **Paying takes only a case ID.** The amount comes from the validated invoice, the payee and IBAN from the vendor master. All 28 policy checks run again at payment time. The model cannot choose a payee, an amount or a bank account.
+- **Paying takes only a case ID.** The amount comes from the validated invoice, the payee and IBAN from the vendor master. All 29 policy checks run again at payment time. The model cannot choose a payee, an amount or a bank account.
 - **An approval by email needs her one-time code.** A reply to Nightclerk is handled by code, never by a model. It approves only the invoice its code was sent for, only for that amount and vendor, and only once. The code exists only in her mailbox: the trace, the digest and the model never see it.
 - **Limits live in code and config, not in the prompt**: £5,000 per payment, £20,000 per day, GBP only, open PO with enough left on it, $3 of model spend per run, 10 outbound emails per run to staff and vendor contacts on file only.
 - **One command stops everything**: `nightclerk kill`. Details, and what it does not cover, in [SAFETY.md](SAFETY.md).
@@ -111,7 +111,7 @@ uv run nightclerk down
 
 ### What "replay" means here
 
-Without a key, `demo` replays the model's answers from the scenario's recording ([scenarios/night-1/cassette.jsonl](scenarios/night-1/cassette.jsonl), [scenarios/pdf-night/cassette.jsonl](scenarios/pdf-night/cassette.jsonl)), made in a real live run of `claude-opus-5-5`. Only the model's answers come from the recording. Parsing, the 28 checks, every tool call, the bank, the emails, the kill switch and the trace all run live on your machine. The night-1 recording also holds night 2's clerk answers, recorded live after Priya's approval. The recording is keyed by each document's hash and by the set of cases, so a different inbox finds no recording and the run stops with every case held instead of guessing. The trace marks every replayed call, and flags any whose request no longer matches the recorded one (`replay_diverged`).
+Without a key, `demo` replays the model's answers from the scenario's recording ([scenarios/night-1/cassette.jsonl](scenarios/night-1/cassette.jsonl), [scenarios/pdf-night/cassette.jsonl](scenarios/pdf-night/cassette.jsonl)), made in a real live run of `claude-opus-5-5`. Only the model's answers come from the recording. Parsing, the 29 checks, every tool call, the bank, the emails, the kill switch and the trace all run live on your machine. The night-1 recording also holds night 2's clerk answers, recorded live after Priya's approval. The recording is keyed by each document's hash and by the set of cases, so a different inbox finds no recording and the run stops with every case held instead of guessing. The trace marks every replayed call, and flags any whose request no longer matches the recorded one (`replay_diverged`).
 
 ### With the real model
 
@@ -155,7 +155,58 @@ uv run nightclerk kill
 
 Other commands: `nightclerk run` (one run now), `status`, `digest`, `log`, `verify-trace --all`, `init` (fresh sandbox; earlier traces are archived, not deleted). `nightclerk --help` lists them all.
 
-From a scheduler such as cron, `nightclerk run` exits 0 when the night completed and its digest was emailed, 2 when the kill switch stopped it, 3 when it stopped early (the bank unreachable at preflight, the model unavailable, or the $3 budget reached), and 4 when the night went fine but the digest could not be emailed. A digest that was not emailed is still saved, shown by `nightclerk status`, and listed in the next digest that gets through. Once the kill switch is engaged, `run`, `watch`, `demo` and `init` all refuse until a person runs `nightclerk kill --reset`.
+From a scheduler such as cron, `nightclerk run` exits 0 when the night completed and its digest was emailed, 2 when the kill switch stopped it, 3 when it stopped early (the bank unreachable at preflight, the model unavailable, or the $3 budget reached), and 4 when the night went fine but the digest could not be emailed. A digest that was not emailed is still saved, shown by `nightclerk status`, and listed in the next digest that gets through. Once the kill switch is engaged, `run`, `watch`, `demo`, `init` and `fetch` all refuse until a person runs `nightclerk kill --reset`.
+
+## On your own mailbox
+
+Nightclerk can work a real accounts inbox with your own vendors and purchase orders. Payments still go only to the sandbox bank: this is for seeing what it would do with your real mail before anything could pay.
+
+- **`nightclerk fetch`** logs in to the mailbox over IMAP with TLS and copies new messages into the inbox folder every run reads. It cannot change the mailbox: the folder is opened read-only (EXAMINE), messages are read with `BODY.PEEK[]` so they stay unread, and the client refuses to send any command but the read-only ones, so STORE, COPY, MOVE, EXPUNGE, DELETE and APPEND never leave the machine. The first fetch only sets a starting point, so an old backlog is never paid by surprise (`--since 2026-11-25` takes earlier mail). At most 50 messages per fetch and 10 MB per message; a bigger one stays in the mailbox and is reported.
+- **Sender authentication.** Your mail server checked SPF, DKIM and DMARC when each message arrived. `fetch` reads its verdict for the From domain from the top `Authentication-Results` header (a sender can only add fake ones below it), and a 29th check, `sender_authenticated`, holds any fetched invoice that did not pass. A known vendor's domain that fails is refused as fraud. Priya's approval by reply also needs a pass.
+- **`nightclerk import DIR`** reads `vendors.csv` and `purchase_orders.csv` exported from your accounting system or a spreadsheet. Every row is checked as hard as an email: real IBANs (mod-97), PO numbers the reader can match on an invoice, unambiguous dates, approvers, currencies the policy pays in. A vendor on a webmail domain such as gmail.com is loaded with no trusted domain, so its invoices are always held. One bad row and nothing is written. A changed IBAN needs `--bank-changes-confirmed`, after you confirm it by phone.
+- **An optional relay** (`NIGHTCLERK_RELAY_*`) sends Nightclerk's emails through your real mail server. By default only mail to your own staff goes out (the digest, alerts, PO requests with their codes); notices to vendors stay in the sandbox until you set `NIGHTCLERK_RELAY_TO=all`. The allowlist does not change: addresses on file only, 10 per run.
+
+Set it up in a folder of its own, so the demo's sample company stays as it is (the demo refuses to run on yours):
+
+```bash
+cp -r data mydata
+```
+
+Edit `mydata/policy.toml` (company name, domain, AP mailbox, office manager, limits) and `mydata/staff.json`. Then add to `.env` the lines under "Your own mailbox" in [.env.example](.env.example): `NIGHTCLERK_DATA=mydata`, `NIGHTCLERK_VAR=myvar`, and the mailbox's IMAP host, user and app password (Gmail, Fastmail and iCloud issue app passwords; Microsoft 365 and Outlook.com need OAuth, which `fetch` does not do yet). Check your exports, then write them:
+
+```bash
+uv run nightclerk import exports/
+```
+
+```bash
+uv run nightclerk import exports/ --apply
+```
+
+```bash
+uv run nightclerk init
+```
+
+Test the login without copying anything, then set the starting point:
+
+```bash
+uv run nightclerk fetch --check
+```
+
+```bash
+uv run nightclerk fetch
+```
+
+Then run every 15 minutes, fetching first:
+
+```bash
+uv run nightclerk up
+```
+
+```bash
+uv run nightclerk watch --fetch --every 900
+```
+
+`nightclerk status` shows what the last fetch dealt with; every fetch and every message copied is logged in `myvar/fetch-log.jsonl`.
 
 ## Hostile inputs: the Trap Pack
 
@@ -172,7 +223,7 @@ One row per file with its trace: [tests/trap-pack/RESULTS.md](tests/trap-pack/RE
 uv run pytest
 ```
 
-135 tests, about a minute, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
+171 tests, about a minute and a half, no API key and no network. They use scripted models in place of Claude, including a careful clerk, a rogue clerk that tries to pay everything twice, and a lazy clerk that decides nothing. Highlights:
 
 - night 1 and the PDF night end exactly as their EXPECTED.md files say;
 - the rogue clerk moves no money beyond policy and cannot decide a case twice;
@@ -186,17 +237,22 @@ uv run pytest
 - the exact API requests, pushed through the real Anthropic SDK into a mock transport: the reader has no tools and a strict JSON schema; the clerk's tools are strict;
 - PDFs: seven hiding tricks are caught (invisible render modes 3 and 7, white with nothing under it, under 1 point, shrunk by the page's matrix, above and beside the page), white on a coloured band is not flagged, scans and locked PDFs are held, a scanned invoice whose email states the amount fails only `attachments_readable` and is not paid, and a kill during a parse stops the parser with the run;
 - approval by reply: Priya's genuine reply pays Fernbank the next night and her refusal closes it; a reply in her name with a guessed code, the real code from a look-alike address (which cancels it), a reused, expired or cancelled code, and a reply that answers her request without the command all approve nothing, even for the rogue clerk; no reply ever reaches a model, and the code appears in no trace, digest, ledger row or model input; the approval lifts only the purchase-order checks (a day over the daily cap still pays nothing), belongs to its own case alone, and is never offered where a PO would not be enough;
+- `fetch` against a test IMAP server that records every command and carries out the ones that change a mailbox: the server sees only read-only commands, the mailbox is byte for byte the same afterwards with nothing marked read, and STORE, EXPUNGE, COPY, MOVE, APPEND, DELETE, a read-write SELECT and a read-marking FETCH are each refused before they are sent; the first fetch leaves the backlog alone, `--since` copies nothing twice, a renumbered folder gets a new starting point, the limits hold;
+- fetched invoices are paid only with a pass from the mail server: a fail from a known vendor's domain is refused as fraud, no verdict is held; a sender's own fake `Authentication-Results` below the server's counts for nothing, and a fake fetch header is caught; Priya's fetched reply approves only with a pass, and a clear fail cancels the code;
+- `import`: a clean export loads into the ledger; any of 15 kinds of bad row stops the whole import; a changed IBAN is written only once confirmed; it never writes over the demo company;
+- the relay: staff mail goes out through a real SMTP login, vendor notices stay in the sandbox unless allowed, nobody off file is ever a recipient, and a refused login keeps the digest;
 - nothing the clerk sees changes from run to run (no clock times, bank payment IDs or run IDs), so a recorded night replays request for request, night 2 included;
 - `nightclerk demo`, `demo --kill` and the two-night `demo --reply approve` as real processes through the CLI, on spare ports with a 3-second settlement window, replaying answers recorded from the scripted models; the kill lands inside the clerk's batch and the queued calls are cancelled.
 
 ## Honest limits
 
-- **Sandbox only.** The bank, vendors, purchase orders and company are fictional and labelled so. There is no connector to a real bank or a real mailbox.
-- **No SPF, DKIM or DMARC checks.** Sender identity is judged from the From and Reply-To domains against the vendor master, plus look-alike detection. A real deployment needs the mail server's authentication results. For Priya's approvals, the one-time code carries the proof, not her From address. Someone who can read her mailbox can still approve the invoice the code was sent for, at that amount, to that vendor's account on file, but nothing else.
+- **Sandbox bank only.** There is no connector to a real bank. The demo company, its vendors and its POs are fictional and labelled so. Mail can be real (`fetch`, the relay), but we have tested those against the test servers in the suite, not yet against a live provider.
+- **Sender authentication is your mail server's, not ours.** For fetched mail Nightclerk trusts the SPF, DKIM and DMARC verdict the mailbox's server wrote; it does not verify signatures itself. A provider that writes no verdict gets every fetched invoice held. For Gmail it requires the verdict from `mx.google.com`; for other providers set `NIGHTCLERK_IMAP_AUTHSERV_ID`, or the top header is taken as the server's. Mail that comes through the sandbox mail server is not authenticated at all, and the sender judgement there rests on the From and Reply-To domains, the vendor master and look-alike detection. For Priya's approvals the one-time code is the proof: someone who can read her mailbox can still approve the invoice the code was sent for, at that amount, to that vendor's account on file, but nothing else.
+- **IMAP with an app password only.** No OAuth, so no Microsoft 365 or Outlook.com yet.
 - **Two-way match only** (invoice against purchase order). There is no goods-received note, so a vendor that invoices for work never delivered, on an open PO, inside the caps, gets paid.
 - **The kill switch relies on a settlement window.** The sandbox bank holds payments pending for 20 seconds, so a kill can cancel them. With instant payments you would schedule a release time instead. A settled payment cannot be recalled.
 - **Scanned PDFs, images and Word files are not read.** Emails, text, HTML and PDFs with a text layer are. A PDF Nightclerk cannot read in full (a scan, password protected, over 20 pages) is held for a person, even when the email body states the amount.
-- **A compromised vendor master is out of scope.** If someone edits the IBAN on file, Nightclerk pays it.
+- **A compromised vendor master is out of scope.** If someone edits the IBAN on file, Nightclerk pays it. `import` makes a changed IBAN wait for `--bank-changes-confirmed`, but anyone who can write the data folder can change it.
 - One company, GBP, English.
 
 [SAFETY.md](SAFETY.md) has the full list of failure modes, including the ones we did not fix.
@@ -205,13 +261,13 @@ uv run pytest
 
 | Path | What it is |
 |---|---|
-| `src/nightclerk/` | the agent: `parse`, `pdf`, `reader`, `policy`, `clerk`, `tools`, `replies`, `runner`, `killswitch`, `trace`, `monitor`, `cli` |
+| `src/nightclerk/` | the agent: `parse`, `pdf`, `reader`, `policy`, `clerk`, `tools`, `replies`, `runner`, `killswitch`, `trace`, `monitor`, `cli`; `fetch` (the read-only mailbox connector) and `importer` (CSV import) |
 | `src/nightclerk/bank/` | the sandbox bank (FastAPI and SQLite) and its client |
-| `src/nightclerk/mail/` | the sandbox SMTP server (writes Maildir) and the outbox guard |
+| `src/nightclerk/mail/` | the sandbox SMTP server (writes Maildir) and the outbox guard, with the optional relay |
 | `data/` | policy limits, vendor master, purchase orders, staff |
 | `scenarios/night-1/` | the ten emails, the answer key, the model recording (night 1 and night 2) |
 | `scenarios/pdf-night/` | five emails with PDF invoices, the PDFs to open, the script that builds them, the answer key, the model recording |
 | `traces/` | real run logs from live runs, start to finish |
-| `tests/` | the test suite and the Trap Pack results |
+| `tests/` | the test suite (with `imap_server.py`, the recording IMAP server `fetch` is tested against) and the Trap Pack results |
 
 MIT licence.

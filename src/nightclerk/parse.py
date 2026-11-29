@@ -326,7 +326,23 @@ def _decode_part(part) -> str:
 # Headers that mail servers add in transit. They differ on every delivery, so
 # they are left out of a message's identity hash: the same message delivered
 # twice (or re-delivered after a crash) is recognised as already seen.
-TRANSPORT_HEADERS = {"received", "delivered-to", "x-sandbox-envelope-from", "return-path"}
+TRANSPORT_HEADERS = {"received", "delivered-to", "x-sandbox-envelope-from", "return-path", "x-nightclerk-fetched"}
+# `nightclerk fetch` writes this as the first line of every message it copies from a real
+# mailbox, with the mailbox server's SPF, DKIM and DMARC verdict for the From domain.
+FETCHED_PREFIX = b"x-nightclerk-fetched:"
+
+
+def fetched_auth(raw: bytes) -> tuple[str | None, bool]:
+    """(verdict, forged). The verdict is read only from a first line fetch wrote: the sandbox mail
+    server puts its own headers first, so a sender's copy of the header is never in that place.
+    A copy anywhere else in a fetched message was written by the sender: forged."""
+    head = raw.replace(b"\r\n", b"\n").partition(b"\n\n")[0]
+    lines = head.split(b"\n")
+    if not lines or not lines[0].lower().startswith(FETCHED_PREFIX):
+        return None, False
+    m = re.search(rb"\bsender-auth=(pass|fail|none)\b", lines[0])
+    forged = any(ln.lower().startswith(FETCHED_PREFIX) for ln in lines[1:])
+    return (m.group(1).decode() if m else "none"), forged
 
 
 def message_digest(raw: bytes) -> str:
@@ -379,6 +395,11 @@ def parse_email(raw: bytes, filename: str = "message.eml") -> ParsedDoc:
     }
     if not from_addr:
         doc.add_signal("missing_from")
+    auth, forged = fetched_auth(raw)
+    if auth is not None:  # only on mail fetched from a real mailbox, so sandbox case files are unchanged
+        doc.headers["sender_auth"] = auth
+        if forged:
+            doc.add_signal("forged_fetch_header")
 
     sections: list[str] = []
     seen_plain = seen_html = False
